@@ -36,6 +36,7 @@ import { configureRuntimePaths } from "./services/paths";
 import { PythonDependencyManager } from "./services/python-dependency-manager";
 import { ResourceLocationManager } from "./services/resource-location-manager";
 import { ServiceManager } from "./services/service-manager";
+import { runManagedShutdown } from "./services/managed-shutdown";
 import { SourceSettingsManager } from "./services/source-settings-manager";
 import { isWindowVisuallyMaximized } from "./window-state";
 import { describeStartupFailure, writeStartupFailureLog } from "./services/startup-failure";
@@ -419,21 +420,12 @@ function requestQuit(): void {
     "system",
     "quit requested, shutting down managed services",
   );
-  void (async () => {
-    try {
-      maiBotDeploymentManager.cancel();
-      await resourceLocationManager.finishBeforeQuit();
-      await serviceManager.shutdownAll();
-    } catch (error: unknown) {
-      logStore.append(
-        "desktop",
-        "system",
-        `service shutdown failed: ${String(error)}`,
-      );
-    } finally {
-      app.quit();
-    }
-  })();
+  void runManagedShutdown({
+    cancelInstall: () => maiBotDeploymentManager.cancel(),
+    finishResources: () => resourceLocationManager.finishBeforeQuit(),
+    stopServices: () => serviceManager.shutdownAll(),
+    log: (message) => logStore.append("desktop", "system", message),
+  }).finally(() => app.quit());
 }
 
 serviceManager.on("qq-account-setup-required", (backend) => {
