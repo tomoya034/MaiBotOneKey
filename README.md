@@ -1,31 +1,66 @@
-# MaiBot OneKey macOS
+# MaiBot OneKey macOS — 非官方移植成果歸檔
 
-這是 [MaiBot OneKey](https://github.com/Mai-with-u/MaiBotOneKey) 在官方支援 macOS 前的獨立移植。官方推出 Mac 版後，這個移植已停止主要獨立開發。現階段以保存開發成果及供上游參考為主，沒有持續維護或更新承諾。日常安裝請使用 [官方發行版本](https://github.com/Mai-with-u/MaiBotOneKey/releases)。
+[繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md)
 
-## RC6 歸檔
+**非官方歷史原始碼歸檔｜Apple Silicon（arm64）｜GPL-3.0-only**
 
-RC6 是 Apple Silicon 內部測試版（`0.1.0-beta.6`，build `0.1.101`）。成果包括 macOS 桌面啟動器及 App 外的實例管理、官方 Core／Dashboard 整合、MacSafeUpdate、舊環境與資料的配對回復，以及官方 ZIP 資料移轉。這個分支提供整理過的 OneKey 原始碼、資源、合成測試及建置設定。原始 RC6 安裝包與本機實例資料保留在私人歸檔。
+> 本專案是 [Mai-with-u/MaiBotOneKey](https://github.com/Mai-with-u/MaiBotOneKey) 的個人衍生移植，並非官方發行、背書或技術支援管道。官方已有 macOS 版本，日常使用請前往 [官方 Releases](https://github.com/Mai-with-u/MaiBotOneKey/releases)。本庫不提供安裝包，也不承諾後續維護。
 
-- [MacSafeUpdate](docs/macsafeupdate.md) · [配對回復](docs/paired-recovery.md) · [跨平台資料移轉](docs/cross-platform-transfer.md)
-- [來源範圍與建置依賴](docs/source-scope.md) · [歷史驗證與限制](docs/verification.md)
+## 開發背景
 
-## 七份上游補丁
+在官方支援 macOS 之前，我基於 OneKey 進行 Apple Silicon 移植，並探索更新回復及跨平台資料移轉。官方推出 Mac 版後，獨立開發停止；這裡保留原始碼與可供上游參考的修改，不要求官方採納。
 
-V4 驗證了 OneKey 與 MaiBot 的整合方向，V5 將成果拆成七份可分開審查的補丁。
+原始內部測試版 RC6：`0.1.0-beta.6`（build `0.1.101`），產品修訂 `87ec309`。公開來源為經整理的修改快照 `6fe1cae`，歸檔日期 **2026-12-10**；並非原封裝的逐位元副本。
 
-| 儲存庫 | 補丁 |
+## 開發成果
+
+| 項目 | 內容 |
 | --- | --- |
-| OneKey | GitHub 發行附件摘要驗證、回復環境與快照保護、macOS NapCat 程序所有權、Host 重複停止、退出階段診斷 |
-| MaiBot | Core Host 在 Bot 恢復後結束資料交易、Dashboard 在 Bot 暫停時保留資料移轉頁 |
+| macOS 移植 | Electron 桌面啟動器、外部實例管理、官方 Core／Dashboard 整合 |
+| [MacSafeUpdate](docs/macsafeupdate.md) | 候選環境、健康檢查、交易記錄與更新失敗回復；不等同 App 自更新 |
+| [配對回復](docs/paired-recovery.md) | Core、Dashboard 與資料快照的配對，以及回復資源保護 |
+| [跨平台資料移轉](docs/cross-platform-transfer.md) | 沿用官方 ZIP 格式，隔離匯入新實例並驗證；Mac → Windows 未實機驗證 |
 
-退出階段診斷接續 NapCat 程序所有權補丁。[補丁索引](docs/upstream-contributions.md)
+## 上游修補
 
-## 測試與 AI 揭露
+五份 OneKey 補丁以官方 `main` 的 `24a4d83` 為基準，供獨立審閱，尚未提交或合入官方。
 
-OpenAI Codex 主導平台移植、修補、測試設計及大部分測試操作，包括本機 GUI 與受控實例的驗證。RC6 原始來源的既有紀錄為 Bun 663 通過、5 跳過，Python 72 通過，另有型別檢查、Electron 建置及同一台 Apple Silicon Mac 的 Finder 安裝和隔離實例驗證。V5 分別記錄 OneKey 71、Core 11、Dashboard 9 項通過。這些是各自歷史基準的結果。公開快照及新貢獻分支於歸檔時只做靜態審查與重放核對。
+| 補丁 | 用途 | 查看 |
+| --- | --- | --- |
+| GitHub 發行附件 SHA-256 驗證 | 驗證下載內容與發行附件摘要 | [Branch](https://github.com/tomoya034/MaiBotOneKey/tree/contrib/v5-github-release-digest) · [Diff](https://github.com/tomoya034/MaiBotOneKey/compare/main...contrib/v5-github-release-digest) |
+| 回復環境與快照引用保護 | 保留部署／交易引用的回復資源 | [Branch](https://github.com/tomoya034/MaiBotOneKey/tree/contrib/v5-recovery-references) · [Diff](https://github.com/tomoya034/MaiBotOneKey/compare/main...contrib/v5-recovery-references) |
+| macOS NapCat 程序所有權 | 限制清理至受管程序 | [Branch](https://github.com/tomoya034/MaiBotOneKey/tree/contrib/v5-macos-napcat-ownership) · [Diff](https://github.com/tomoya034/MaiBotOneKey/compare/main...contrib/v5-macos-napcat-ownership) |
+| Host 重複停止處理 | 安全重試受管 Host 停止 | [Branch](https://github.com/tomoya034/MaiBotOneKey/tree/contrib/v5-macos-host-stop) · [Diff](https://github.com/tomoya034/MaiBotOneKey/compare/main...contrib/v5-macos-host-stop) |
+| macOS 退出階段診斷 | 記錄退出階段及耗時 | [Branch](https://github.com/tomoya034/MaiBotOneKey/tree/contrib/v5-macos-shutdown-diagnostics) · [Diff](https://github.com/tomoya034/MaiBotOneKey/compare/contrib/v5-macos-napcat-ownership...contrib/v5-macos-shutdown-diagnostics) |
+ 
+退出診斷依賴 NapCat 所有權補丁，其差異連結以該分支為基準。另外兩份 MaiBot Core／Dashboard 修補已在本機整理，**未公開**。詳見 [補丁索引](docs/upstream-contributions.md)。
 
-現有證據沒有涵蓋完整人工程式碼審查、乾淨 Mac／登入自啟、Developer ID／公證、正式簽署自更新、真實 QQ／模型服務或 Mac → Windows 實機往返。RC6 原生匯入以零訊息、零會話的結果結案，非空 Dashboard 歷史留待驗證。歷史偶發慢停的根因仍未定位。
+## 來源與文件
 
-## 授權
+| 入口 | 說明 |
+| --- | --- |
+| [macos-legacy](https://github.com/tomoya034/MaiBotOneKey/tree/macos-legacy) | RC6 來源快照（固定歸檔） |
+| [main](https://github.com/tomoya034/MaiBotOneKey/tree/main) | 保存的官方基準 |
+| [archive](https://github.com/tomoya034/MaiBotOneKey/tree/archive) | 本頁及文件入口 |
+| [來源與建置範圍](docs/source-scope.md) | 工具鏈、缺少的封裝輸入及可重現性限制 |
+| [歷史驗證與限制](docs/verification.md) | 測試情境、結果及未驗證範圍 |
 
-沿用原 OneKey 作者及 [GPL-3.0-only](LICENSE)。原始作者與上游貢獻者資訊保留於官方提交、套件及各元件的授權告知。下游移植由 HSUAN. 發起，OpenAI Codex 主導實作。第三方軟體依其各自授權提供。[第三方告知](resources/macos/THIRD_PARTY_NOTICES.md)
+公開快照未包含歷史 Dashboard wheels、完整發行輸入或私人實例資料，不能直接重建原 RC6 DMG。不要將歷史實例直接交由官方版本接管；先備份並使用隔離副本。
+
+## 測試與限制
+
+以下是原始開發基準的歷史紀錄，**不是公開快照重新測試的結果**。
+
+| 範圍 | 紀錄 |
+| --- | --- |
+| RC6 | Bun 663 通過、5 跳過、0 失敗；Python 72 通過；型別檢查與 Electron 建置 |
+| V5 | OneKey 71、Core 11、Dashboard 9 項通過 |
+| 本機情境 | Finder 安裝、隔離實例、首次部署、更新回復、官方 ZIP 匯出與新實例匯入 |
+
+RC6 最終原生匯入為零訊息、零會話；歷史 Windows → Mac 驗證限於特定版本的合成資料。乾淨 Mac、登入自啟、正式簽章／公證、自更新、真實 QQ／模型服務與完整跨平台往返未充分驗證；偶發慢停根因尚未定位。
+
+## 作者、AI 與授權
+
+原專案及作者：[Mai-with-u/MaiBotOneKey](https://github.com/Mai-with-u/MaiBotOneKey) 與其貢獻者；移植由 HSUAN. 發起，OpenAI Codex 主導實作、測試設計及大部分驗證操作。未完成逐行人工審查；若日後提交 PR，須依目標專案規範重新審閱與驗證。
+
+本修改來源沿用 [GPL-3.0-only](LICENSE)，保留原始作者、授權及免責告知。第三方內容依其各自授權：[第三方告知](resources/macos/THIRD_PARTY_NOTICES.md)。MaiBot 的使用與資料處理說明見 [官方使用須知](https://github.com/Mai-with-u/MaiBot/blob/main/EULA.md) 與 [隱私說明](https://github.com/Mai-with-u/MaiBot/blob/main/PRIVACY.md)。本庫為技術參考，不提供擔保或官方支援。
