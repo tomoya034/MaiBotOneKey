@@ -9,10 +9,9 @@ import { MaiBotAdapterClient } from "./maibot-adapter-client";
 import type { MaiBotDeploymentManager } from "./maibot-deployment-manager";
 import { isMaiBotPackageMode, readMaiBotDeployment } from "./maibot-deployment-state";
 import { createHash } from "node:crypto";
-import { copyFile, cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { STARTUP_AGREEMENT_FILE } from "./service-startup-defaults";
 import type {
@@ -43,10 +42,6 @@ const GIT_DOWNLOAD_URL = "https://git-scm.com/download/win";
 const MAIBOT_FALLBACK_CONFIG_VERSION = "8.10.22";
 const MAIBOT_WEBUI_FALLBACK_HOST = "127.0.0.1";
 const MAIBOT_WEBUI_FALLBACK_PORT = 8001;
-interface MacNapCatQqCleanupResult {
-  restoredPackage: boolean;
-  cleanedRuntime: boolean;
-}
 
 
 interface MaiBotWebUiEndpoint {
@@ -72,10 +67,6 @@ function uniqueExistingPaths(paths: string[]): string[] {
   }
 
   return existing;
-}
-
-function quoteShellArg(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 const AGREEMENT_FILES: Array<{ id: AgreementDocumentId; title: string; fileName: string; envVar: string }> = [
@@ -710,70 +701,6 @@ export class InitManager {
     return join(this.paths.modulesRoot, moduleName);
   }
 
-  async cleanupMacNapCatQqIntegration(): Promise<MacNapCatQqCleanupResult> {
-    const result: MacNapCatQqCleanupResult = {
-      restoredPackage: false,
-      cleanedRuntime: false,
-    };
-    if (process.platform !== "darwin") {
-      return result;
-    }
-
-    const qqApp = process.env.NAPCAT_QQ_APP?.trim() || "/Applications/QQ.app";
-    const qqPackage = join(qqApp, "Contents", "Resources", "app", "package.json");
-    const packageBackup = `${qqPackage}.maibot-onekey.bak`;
-    if (existsSync(qqPackage) && existsSync(packageBackup)) {
-      const currentRaw = await readFile(qqPackage, "utf8");
-      let currentMain: unknown;
-      try {
-        currentMain = (JSON.parse(currentRaw) as { main?: unknown }).main;
-      } catch {
-        currentMain = undefined;
-      }
-
-      if (typeof currentMain === "string" && currentMain.includes("loadNapCat.js")) {
-        try {
-          await copyFile(packageBackup, qqPackage);
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code !== "EACCES" && code !== "EPERM") {
-            throw error;
-          }
-
-          const command = `cp ${quoteShellArg(packageBackup)} ${quoteShellArg(qqPackage)}`;
-          await runProcess(
-            "/usr/bin/osascript",
-            ["-e", `do shell script ${JSON.stringify(command)} with administrator privileges`],
-            dirname(qqPackage),
-            120_000,
-          );
-        }
-        result.restoredPackage = true;
-      }
-    }
-
-    const qqContainer = process.env.NAPCAT_QQ_CONTAINER?.trim()
-      ? resolve(process.env.NAPCAT_QQ_CONTAINER.trim())
-      : join(homedir(), "Library", "Containers", "com.tencent.qq", "Data");
-    const qqDocuments = join(qqContainer, "Documents");
-    const loaderPath = join(qqDocuments, "loadNapCat.js");
-    const napcatWorkDir = join(qqDocuments, "napcat");
-
-    if (existsSync(loaderPath)) {
-      await rm(loaderPath, { force: true });
-      result.cleanedRuntime = true;
-    }
-
-    if (existsSync(napcatWorkDir)) {
-      const entries = await readdir(napcatWorkDir, { withFileTypes: true });
-      await Promise.all(entries
-        .filter((entry) => entry.name !== "config")
-        .map((entry) => rm(join(napcatWorkDir, entry.name), { recursive: entry.isDirectory(), force: true })));
-      result.cleanedRuntime ||= entries.some((entry) => entry.name !== "config");
-    }
-
-    return result;
-  }
 
   readMaiBotWebUiEndpointSync(): MaiBotWebUiEndpoint {
     const configPath = join(this.paths.maibotRoot, "host", "config.toml");

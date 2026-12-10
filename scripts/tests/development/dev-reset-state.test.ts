@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, parse, resolve } from "node:path";
 import { assertLooksLikeMaiBotRoot, fullResetTargets, readStoredComponentRoots, resetSourceState } from "../../dev/reset-dev-state";
@@ -13,6 +13,16 @@ afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { rec
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "maibot-reset-")); roots.push(root);
   return { root, instance: join(root, "modules", "MaiBot") };
+}
+
+
+async function resetCommand(root: string, args: string[]): Promise<string[]> {
+  const preload = join(root, "reset-os-preload.ts");
+  await writeFile(preload, `import { mock } from "bun:test";
+const os = { ...await import("node:os") };
+mock.module("node:os", () => ({ ...os, homedir: () => ${JSON.stringify(join(root, "synthetic-home"))} }));
+`);
+  return [process.execPath, "--preload", preload, resolve("scripts/dev/reset-dev-state.ts"), ...args];
 }
 
 test("reset accepts missing and template-only default instances before PyPI installation", async () => {
@@ -60,9 +70,9 @@ test("dev reset dry run works in a fresh template-only workspace without deletin
   const { root, instance } = await fixture();
   const template = join(instance, "plugins", "snowluma-adapter", "plugin.py");
   await mkdir(join(instance, "plugins", "snowluma-adapter"), { recursive: true }); await writeFile(template, "adapter template");
-  const child = Bun.spawn([process.execPath, resolve("scripts/dev/reset-dev-state.ts"), "--dry-run"], {
+  const child = Bun.spawn(await resetCommand(root, ["--dry-run"]), {
     cwd: root, stdout: "pipe", stderr: "pipe",
-    env: { ...process.env, APPDATA: join(root, "appdata"), XDG_CONFIG_HOME: join(root, "appdata") },
+    env: { ...process.env, APPDATA: join(root, "appdata"), XDG_CONFIG_HOME: join(root, "appdata"), NAPCAT_QQ_CONTAINER: join(root, "external-QQ") },
   });
   const [output, error, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   expect(code).toBe(0); expect(error).toBe(""); expect(output).toContain("Dry run complete.");
@@ -70,9 +80,9 @@ test("dev reset dry run works in a fresh template-only workspace without deletin
 });
 
 async function runReset(root: string, args: string[]) {
-  const child = Bun.spawn([process.execPath, resolve("scripts/dev/reset-dev-state.ts"), ...args], {
+  const child = Bun.spawn(await resetCommand(root, args), {
     cwd: root, stdout: "pipe", stderr: "pipe",
-    env: { ...process.env, APPDATA: join(root, "appdata"), XDG_CONFIG_HOME: join(root, "appdata") },
+    env: { ...process.env, APPDATA: join(root, "appdata"), XDG_CONFIG_HOME: join(root, "appdata"), NAPCAT_QQ_CONTAINER: join(root, "external-QQ") },
   });
   const [output, error, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   expect(error).toBe("");
@@ -170,4 +180,16 @@ test("source reset only clears the default source instance and its Python enviro
   await resetSourceState(root, settings, false);
   expect(dependencies.some(existsSync)).toBe(false);
   expect(keep.every(existsSync)).toBe(true);
+});
+
+test.skipIf(process.platform !== "darwin")("macOS reset preserves separate QQ data even with an explicit QQ container", async () => {
+  const { root } = await installedFixture();
+  const container = join(root, "external-QQ");
+  const sentinel = join(container, "Documents", "napcat", "config", "preserved.json");
+  await mkdir(join(sentinel, ".."), { recursive: true });
+  await writeFile(sentinel, "owned by QQ");
+  const output = await runReset(root, ["--full"]);
+  expect(output).toContain(join(root, "synthetic-home", "Library", "Application Support", "MaiBotOneKeyDesktop"));
+  expect(output).not.toContain(container);
+  expect(await readFile(sentinel, "utf8")).toBe("owned by QQ");
 });

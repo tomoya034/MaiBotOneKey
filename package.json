@@ -160,7 +160,13 @@
       "artifactName": "MaiBot-OK-${version}-win.${ext}"
     },
     "mac": {
-      "icon": "resources/icon.icns"
+      "icon": "resources/icon.icns",
+      "extraResources": [
+        {
+          "from": "resources/napcat/napcat-macos-launch.sh",
+          "to": "napcat-macos-launch.sh"
+        }
+      ]
     },
     "linux": {
       "icon": "resources/icon.png"

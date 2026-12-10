@@ -302,18 +302,6 @@ async function main(): Promise<void> {
   await addNapCatVersionTargets(targets, napcatRoot);
   await addAdapterConfigTargets(targets, maibotRoot, "snowluma-adapter", "OneBot 适配器");
 
-  if (platform() === "darwin") {
-    const qqContainer = process.env.NAPCAT_QQ_CONTAINER?.trim()
-      ? resolve(process.env.NAPCAT_QQ_CONTAINER.trim())
-      : join(homedir(), "Library", "Containers", "com.tencent.qq", "Data");
-    addTarget(
-      targets,
-      qqContainer,
-      join("Documents", "napcat", "config"),
-      "NapCat QQ runtime config",
-    );
-  }
-
   const uniqueTargets = [...new Map(targets.map((target) => [resolve(target.path), target])).values()];
   console.log(`[reset-dev-state] ${full ? "Full reset" : "State reset"} targets:`);
   for (const target of uniqueTargets) {

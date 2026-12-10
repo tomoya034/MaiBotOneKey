@@ -431,17 +431,6 @@ function requestQuit(): void {
         `service shutdown failed: ${String(error)}`,
       );
     } finally {
-      try {
-        const result = await initManager.cleanupMacNapCatQqIntegration();
-        if (result.restoredPackage) {
-          logStore.append("napcat", "system", "restored QQ package.json during app quit");
-        }
-        if (result.cleanedRuntime) {
-          logStore.append("napcat", "system", "cleaned QQ NapCat runtime files during app quit");
-        }
-      } catch (error: unknown) {
-        logStore.append("napcat", "system", `failed to restore QQ package.json during app quit: ${String(error)}`);
-      }
       app.quit();
     }
   })();
@@ -522,19 +511,6 @@ if (!instanceLock.acquired || !resourceLock.acquired) {
       logStore.append("desktop", "system", `旧环境清理未完成：${String(error)}`),
     );
     await cleanupMaiBotPrivacyLeakOnStartup();
-    await initManager
-      .cleanupMacNapCatQqIntegration()
-      .then((result) => {
-        if (result.restoredPackage) {
-          logStore.append("napcat", "system", "restored stale QQ package.json patch on startup");
-        }
-        if (result.cleanedRuntime) {
-          logStore.append("napcat", "system", "cleaned stale QQ NapCat runtime files on startup");
-        }
-      })
-      .catch((error: unknown) => {
-        logStore.append("napcat", "system", `failed to restore stale QQ package.json patch on startup: ${String(error)}`);
-      });
     registerAppIconResourceProtocol();
     await networkProxyManager.applyStoredSettings().catch((error: unknown) => {
       logStore.append(
