@@ -944,6 +944,9 @@ export class ServiceManager extends EventEmitter {
     if (serviceId === "maibot") this.initManager.cancelMaiBotInstall();
     const definition = this.getDefinition(serviceId);
     const state = this.getState(serviceId);
+    if (process.platform === "darwin" && serviceId === "maibot" && state.hostOnly && state.status === "stopping") {
+      return this.toDescriptor(definition, state);
+    }
     if (!state.ptySessionId && state.status === "starting") {
       const cancelledDependencyUpdate =
         serviceId === "maibot" ? (this.pythonDependencyManager?.cancelStartupUpgrade() ?? false) : false;
