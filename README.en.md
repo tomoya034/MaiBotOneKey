@@ -14,7 +14,11 @@ Historical internal RC6: `0.1.0-beta.6` (build `0.1.101`), product revision `87e
 
 ## Historical test build
 
-RC6 is the internal test build completed during the port, not a new product launch. The installer is not public yet; if security and corresponding-source checks are satisfied, it will be preserved in this repository's [Releases](https://github.com/tomoya034/MaiBotOneKey/releases). The original build is ad-hoc signed and not Apple-notarized. Use an isolated environment for reference; it is not a replacement for official releases or existing instances.
+RC6 is the internal test build completed during the port, not a new product launch. The [RC6 Public Archive (pre-release)](https://github.com/tomoya034/MaiBotOneKey/releases/tag/rc6-public-archive) preserves that work with private build paths removed, additional license notices, and renewed signing and packaging; no new functionality was added. Apple Silicon (arm64) only, ad-hoc signed, not Apple-notarized, and without automatic updates. Use an isolated environment for reference; it is not a replacement for official releases or existing instances.
+
+[DMG (227 MB)](https://github.com/tomoya034/MaiBotOneKey/releases/download/rc6-public-archive/MaiBot-OneKey-macOS-RC6-Public-Archive-arm64.dmg) · [Corresponding source (63.4 MB)](https://github.com/tomoya034/MaiBotOneKey/releases/download/rc6-public-archive/MaiBot-OneKey-macOS-RC6-Public-Archive-Source.zip) · [Third-party notices](https://github.com/tomoya034/MaiBotOneKey/releases/download/rc6-public-archive/RC6-Third-Party-Notices.zip) · [SHA-256](https://github.com/tomoya034/MaiBotOneKey/releases/download/rc6-public-archive/SHA256SUMS.txt)
+
+The public archive was checked on the original Apple Silicon Mac for two isolated launch/exit cycles, PTY I/O and resizing, subprocess lifecycle, Python package loading and package signature integrity. The full historical QA suite was not rerun. Use the dedicated corresponding-source ZIP above, not GitHub's automatically generated Source code archives.
 
 | Area | Result |
 | --- | --- |
