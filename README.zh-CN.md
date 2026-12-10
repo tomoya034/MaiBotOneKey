@@ -2,15 +2,19 @@
 
 [繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md)
 
-**非官方历史源码归档｜Apple Silicon（arm64）｜GPL-3.0-only**
+**非官方开发成果留存｜Apple Silicon（arm64）｜GPL-3.0-only**
 
-> 本项目是 [Mai-with-u/MaiBotOneKey](https://github.com/Mai-with-u/MaiBotOneKey) 的个人衍生移植，并非官方发布、背书或技术支持渠道。官方已有 macOS 版本，日常使用请前往 [官方 Releases](https://github.com/Mai-with-u/MaiBotOneKey/releases)。本仓库不提供安装包，也不承诺持续维护。
+> 本项目是 [Mai-with-u/MaiBotOneKey](https://github.com/Mai-with-u/MaiBotOneKey) 的个人衍生移植，并非官方发布、背书或技术支持渠道。官方已有 macOS 版本，日常使用请前往 [官方 Releases](https://github.com/Mai-with-u/MaiBotOneKey/releases)。本仓库仅留存已有成果，目前暂无继续开发或维护计划。
 
 ## 背景与成果
 
-在官方支持 macOS 前，我基于 OneKey 进行 Apple Silicon 移植，并探索安全更新、配对恢复和跨平台数据迁移。官方推出 Mac 版后，独立开发停止；这里仅保留成果供参考，不要求官方采纳。
+在官方支持 macOS 前，我基于 OneKey 进行 Apple Silicon 移植，并探索安全更新、配对恢复和跨平台数据迁移。官方推出 Mac 版后，我暂无继续开发这个移植的计划，因此将当时完成的成果放在这里，有需要的人可以自行参考、研究或按许可使用。感谢原项目开发者与贡献者。
 
 原内部测试版 RC6：`0.1.0-beta.6`（build `0.1.101`），产品修订 `87ec309`。公开修改快照 `6fe1cae`，归档日期 **2026-12-10**，不是原封装的逐位副本。
+
+## 历史测试版本
+
+RC6 是当时完成的内部测试版本，并非新的产品发布。目前安装包尚未公开；若完成安全及对应源码核对，将通过本仓库的 [Releases](https://github.com/tomoya034/MaiBotOneKey/releases) 留存。原版采用 ad-hoc 签名，未经 Apple 公证，仅建议在隔离环境参考，不应替代官方版本或现有实例。
 
 | 成果 | 说明 |
 | --- | --- |
