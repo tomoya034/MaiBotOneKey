@@ -1,13 +1,13 @@
 import { readWorkspaceBots } from "./maibot-workspace";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { cp, mkdir, readFile, readdir, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, readFile, readdir, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import type { MaiBotModuleUpdateProgress, ModuleUpdateResult, RuntimePaths } from "../../shared/contracts";
 import { PythonDependencyManager } from "./python-dependency-manager";
 import { explainMaiBotUpdateError } from "../../shared/maibot-update-error";
 import { SourceSettingsManager } from "./source-settings-manager";
-import { deploymentFile, isMaiBotPackageMode, maiBotEnvironmentRoot, readMaiBotDeployment, validGeneration, type MaiBotDeployment } from "./maibot-deployment-state";
+import { deploymentFile, isMaiBotPackageMode, maiBotEnvironmentRoot, readMaiBotDeployment, readMaiBotRecoveryReferences, validGeneration, type MaiBotDeployment } from "./maibot-deployment-state";
 
 type Progress = (progress: MaiBotModuleUpdateProgress) => void;
 type DeploymentPython = Pick<PythonDependencyManager, "ensurePythonEnvironment" | "installMaiBot" | "execute">;
@@ -40,6 +40,7 @@ export class MaiBotDeploymentManager {
 
   async ensureInstalled(onProgress?: Progress): Promise<void> {
     if (!this.isPackageMode()) return;
+    await this.assertWritableRecoveryState();
     await this.recoverInterruptedInstall();
     let deployment = this.getState();
     if (!deployment) {
@@ -106,6 +107,7 @@ export class MaiBotDeploymentManager {
     const hasSourceEntry = existsSync(join(rootPath, "bot.py"));
     if (!previousSource && !hasSourceEntry && !existsSync(join(rootPath, "src"))) return;
 
+    await this.assertWritableRecoveryState({ preserveSnapshot: true });
     const root = await realpath(rootPath);
     if (dirname(root) === root) throw new Error(`MaiBot 实例目录不能是文件系统根目录：${root}`);
     const entries = new Map((await readdir(root, { withFileTypes: true })).map((entry) => [
@@ -127,7 +129,8 @@ export class MaiBotDeploymentManager {
   }
 
   private async installIntoNewEnvironment(version: string, signal: AbortSignal, onProgress?: Progress): Promise<ModuleUpdateResult> {
-    if (existsSync(this.pendingFile())) throw new Error("旧更新中断，请先启动 MaiBot 完成恢复，再更新程序包。");
+    await this.assertWritableRecoveryState();
+    if (await this.readPendingGeneration()) throw new Error("旧更新中断，请先启动 MaiBot 完成恢复，再更新程序包。");
     const before = this.getState();
     const generation = randomUUID();
     const root = this.paths.maibotRoot;
@@ -216,21 +219,52 @@ export class MaiBotDeploymentManager {
     await rm(environment, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 
+  private async checkTransactionDirectory(): Promise<void> {
+    const directory = join(this.paths.maibotRoot, ".onekey", "transactions");
+    try {
+      const info = await lstat(directory);
+      if (!info.isDirectory() || info.isSymbolicLink() || (await readdir(directory)).length > 0) {
+        throw new Error("发现无法识别的恢复事务引用，已保留原资源。");
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+
+  private async assertWritableRecoveryState({ preserveSnapshot = false } = {}): Promise<void> {
+    const { previous, snapshot } = readMaiBotRecoveryReferences(this.paths.maibotRoot);
+    if (previous || (snapshot && !preserveSnapshot)) throw new Error("部署记录包含配对恢复引用，请先完成兼容迁移。");
+    await this.checkTransactionDirectory();
+  }
+
+  private async readPendingGeneration(): Promise<string | undefined> {
+    try {
+      const path = this.pendingFile();
+      const info = await lstat(path);
+      if (!info.isFile() || info.isSymbolicLink()) throw new Error("中断恢复引用不是普通文件，已保留旧备份。");
+      const record = JSON.parse(await readFile(path, "utf8"));
+      if (!record || Object.keys(record).length !== 1 || !validGeneration(record.generation)) {
+        throw new Error("中断恢复引用无效，已保留旧备份。");
+      }
+      return record.generation;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+  }
+
   async cleanupUnusedGenerations(kind: "environments" | "snapshots"): Promise<void> {
     if (this.paths.maibotDevMode === "source" || !existsSync(this.paths.maibotRoot)) return;
-    const current = this.getState();
-    if (kind === "environments" && !current) return;
-    const hasPending = existsSync(this.pendingFile());
-    const pending = hasPending
-      ? (JSON.parse(await readFile(this.pendingFile(), "utf8")) as { generation: unknown }).generation
-      : undefined;
-    if (hasPending && !validGeneration(pending)) throw new Error("中断恢复记录无效，已保留旧备份。");
+    await this.checkTransactionDirectory();
+    const { active, previous, snapshot } = readMaiBotRecoveryReferences(this.paths.maibotRoot);
+    if (kind === "environments" && !active) return;
+    const pending = await this.readPendingGeneration();
+    const references = kind === "environments" ? [active, previous, pending] : [snapshot, pending];
+    const protectedNames = new Set(references.map((name) => name?.toLowerCase()));
     const parent = join(await realpath(this.paths.maibotRoot), ".onekey", kind);
     if (!existsSync(parent)) return;
     const canonical = await realpath(parent);
     if (relative(parent, canonical)) throw new Error(`跳过被重定向的清理目录：${parent}`);
-    const active = kind === "environments" ? current?.generation : undefined;
-    const protectedNames = new Set([active?.toLowerCase(), typeof pending === "string" ? pending.toLowerCase() : undefined]);
     const failures: unknown[] = [];
     for (const entry of await readdir(canonical, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.isSymbolicLink() || protectedNames.has(entry.name) || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(entry.name)) continue;
@@ -244,11 +278,11 @@ export class MaiBotDeploymentManager {
   }
 
   private async recoverInterruptedInstall(): Promise<void> {
-    if (!existsSync(this.pendingFile())) return;
-    const pending = JSON.parse(await readFile(this.pendingFile(), "utf8")) as { generation: string };
-    const environment = maiBotEnvironmentRoot(this.paths.maibotRoot, pending.generation);
-    if (this.getState()?.generation !== pending.generation) {
-      await this.restoreSnapshot(pending.generation);
+    const generation = await this.readPendingGeneration();
+    if (!generation) return;
+    const environment = maiBotEnvironmentRoot(this.paths.maibotRoot, generation);
+    if (this.getState()?.generation !== generation) {
+      await this.restoreSnapshot(generation);
       await rm(environment, { recursive: true, force: true });
     }
     await rm(this.pendingFile());

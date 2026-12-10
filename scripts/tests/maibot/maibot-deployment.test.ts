@@ -321,7 +321,7 @@ test("launcher startup cleanup handles earlier migrations without following sour
   expect(existsSync(join(instance, "bot.py"))).toBe(false);
   expect(existsSync(join(instance, "src"))).toBe(false);
   expect(await readFile(join(external, "keep.py"), "utf8")).toBe("external source");
-  expect(manager.getState()).toEqual({ ...state, previous: undefined, snapshot: undefined });
+  expect(manager.getState()).toEqual({ ...state, previous: undefined });
 
   await mkdir(join(instance, "src"));
   await writeFile(join(instance, "src", "__init__.py"), "");
@@ -503,7 +503,7 @@ test("package update completes without running MaiBot or initializing its worksp
   expect(manager.getState()?.packageVersion).toBe("1.4.1");
 });
 
-test("startup cleanup removes old rollback files and preserves active, interrupted and unrelated files", async () => {
+test("startup cleanup preserves explicit rollback references and prunes unrelated generations", async () => {
   const { manager, instance } = await fixture(true);
   await manager.install("1.4.0");
   await manager.install("1.4.1");
@@ -529,11 +529,11 @@ test("startup cleanup removes old rollback files and preserves active, interrupt
   await writeFile(pending, JSON.stringify({ generation: abandoned }));
   await manager.cleanupUnusedGenerations("snapshots");
   await manager.cleanupUnusedGenerations("environments");
-  expect(existsSync(join(root, oldSnapshot))).toBe(false);
+  expect(existsSync(join(root, oldSnapshot))).toBe(true);
   expect(existsSync(join(root, abandoned))).toBe(true);
   expect(existsSync(join(root, incomplete))).toBe(false);
   expect(existsSync(maiBotEnvironmentRoot(instance, current.generation))).toBe(true);
-  expect(existsSync(maiBotEnvironmentRoot(instance, oldEnvironment))).toBe(false);
+  expect(existsSync(maiBotEnvironmentRoot(instance, oldEnvironment))).toBe(true);
   expect(existsSync(maiBotEnvironmentRoot(instance, abandoned))).toBe(true);
 
   await rm(pending);
@@ -553,4 +553,44 @@ test("startup cleanup does not follow a redirected snapshot directory", async ()
   await symlink(external, join(instance, ".onekey", "snapshots"), process.platform === "win32" ? "junction" : "dir");
   await expect(manager.cleanupUnusedGenerations("snapshots")).rejects.toThrow("重定向");
   expect(existsSync(backup)).toBe(true);
+});
+
+test("cleanup leaves unknown deployment or transaction references intact", async () => {
+  const { manager, instance } = await fixture();
+  await manager.install("1.4.1");
+  const current = manager.getState()!;
+  const generation = randomUUID();
+  const environment = maiBotEnvironmentRoot(instance, generation);
+  const snapshot = join(instance, ".onekey", "snapshots", generation);
+  await mkdir(environment);
+  await mkdir(snapshot, { recursive: true });
+  await writeFile(join(environment, "maibot-python-env.json"), "{}");
+  const transactions = join(instance, ".onekey", "transactions");
+  const pending = join(instance, ".onekey", "pending.json");
+  for (const record of [
+    { ...current, futureRecovery: { generation } },
+    { ...current, previous: { mode: "pypi", generation: "../outside", packageVersion: "1.4.0" } },
+    { ...current, snapshot: "../outside" },
+  ]) {
+    await writeFile(deploymentFile(instance), JSON.stringify(record));
+    await expect(manager.cleanupUnusedGenerations("environments")).rejects.toThrow("引用");
+    await expect(manager.cleanupUnusedGenerations("snapshots")).rejects.toThrow("引用");
+    expect(existsSync(environment)).toBe(true);
+    expect(existsSync(snapshot)).toBe(true);
+  }
+  await writeFile(deploymentFile(instance), JSON.stringify(current));
+  await mkdir(transactions);
+  await writeFile(join(transactions, "unrecognized.json"), JSON.stringify({ generation }));
+  await expect(manager.cleanupUnusedGenerations("environments")).rejects.toThrow("引用");
+  await expect(manager.cleanupUnusedGenerations("snapshots")).rejects.toThrow("引用");
+  await expect(manager.install("1.4.2")).rejects.toThrow("引用");
+  expect(existsSync(environment)).toBe(true);
+  expect(existsSync(snapshot)).toBe(true);
+  await rm(join(transactions, "unrecognized.json"));
+  await writeFile(pending, JSON.stringify({ generation, otherReference: "unknown" }));
+  await expect(manager.cleanupUnusedGenerations("environments")).rejects.toThrow("引用");
+  await expect(manager.ensureInstalled()).rejects.toThrow("引用");
+  expect(existsSync(environment)).toBe(true);
+  expect(existsSync(snapshot)).toBe(true);
+  expect(existsSync(pending)).toBe(true);
 });
