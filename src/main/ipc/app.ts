@@ -12,14 +12,13 @@ import { InstanceRegistry } from "../services/instance-registry";
 import { INSTANCE_RELAUNCH_ARG } from "../services/development-instances";
 import { DEV_RESTART_FILE_ENV } from "../../shared/development-restart";
 import type { InstanceCreateRequest } from "../../shared/contracts";
-import { once } from "node:events";
-import { createHash } from "node:crypto";
-import { fetchMirrorManifest, isOfficialLauncherDownloadUrl, withDownloadFallback } from "../services/launcher-update-mirror";
+import { downloadLauncherUpdate } from "../services/launcher-update-integrity";
+import { fetchMirrorManifest, isOfficialLauncherDownloadUrl } from "../services/launcher-update-mirror";
 import { resolveMaiBotUpdateTarget } from "../../shared/maibot-update-target";
 import { isWindowsLongPathError } from "../../shared/windows-long-path";
 import { enableWindowsLongPaths, windowsLongPathsEnabled } from "../services/windows-long-path";
 import { LauncherAutoStart, LauncherStartupCoordinator, readOpenAtLogin, saveOpenAtLogin } from "../services/launcher-startup";
-import { createWriteStream, existsSync, writeFileSync, type WriteStream } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import {
   mkdir,
   readdir,
@@ -90,7 +89,6 @@ import { readMaiBotDeployment } from "../services/maibot-deployment-state";
 import type { AppIconManager } from "../services/app-icon-manager";
 import { LogStore } from "../services/log-store";
 import { LauncherUiSettingsManager } from "../services/launcher-ui-settings-manager";
-import { getLauncherUpdateDownloadRoot } from "../services/launcher-update-cleanup";
 import { ModuleUpdater } from "../services/module-updater";
 import { NetworkProxyManager } from "../services/network-proxy-manager";
 import { PythonDependencyManager } from "../services/python-dependency-manager";
@@ -158,7 +156,8 @@ interface GitHubReleaseAsset {
   size?: unknown;
   browser_download_url?: unknown;
   fallback_download_url?: string;
-  sha256?: string;
+  digest?: unknown;
+  sha256?: unknown;
 }
 
 interface GitHubReleasePayload {
@@ -174,18 +173,11 @@ interface GitHubReleasePayload {
 interface LauncherUpdateInternalInfo extends LauncherUpdateInfo {
   downloadUrl?: string;
   fallbackDownloadUrl?: string;
-  sha256?: string;
+  digest?: unknown;
+  sha256?: unknown;
 }
 
-interface LauncherUpdateDownloadResult {
-  installerPath: string;
-  receivedBytes: number;
-  totalBytes?: number;
-}
 
-type LauncherUpdateDownloadProgressCallback = (
-  progress: LauncherUpdateDownloadProgress,
-) => void;
 
 interface RegisterAppIpcOptions {
   paths: RuntimePaths;
@@ -962,6 +954,7 @@ async function fetchLauncherUpdateInfo(
       checkedAt: Date.now(),
       source: mirror ? "CNB · Mai-with-u/MaiBotOneKey" : `GitHub 官方 · ${ONEKEY_RELEASE_SOURCE}`,
       fallbackDownloadUrl: asset?.fallback_download_url,
+      digest: asset?.digest,
       sha256: asset?.sha256,
       downloadUrl:
         typeof asset?.browser_download_url === "string"
@@ -976,174 +969,8 @@ async function fetchLauncherUpdateInfo(
 function publicLauncherUpdateInfo(
   update: LauncherUpdateInternalInfo,
 ): LauncherUpdateInfo {
-  const { downloadUrl: _downloadUrl, fallbackDownloadUrl: _fallback, sha256: _sha256, ...publicUpdate } = update;
+  const { downloadUrl: _downloadUrl, fallbackDownloadUrl: _fallback, digest: _digest, sha256: _sha256, ...publicUpdate } = update;
   return publicUpdate;
-}
-
-function parseContentLength(value: string | null): number | undefined {
-  if (!value) {
-    return undefined;
-  }
-  const length = Number(value);
-  return Number.isFinite(length) && length > 0 ? length : undefined;
-}
-
-function launcherDownloadProgress(
-  phase: LauncherUpdateDownloadProgress["phase"],
-  update: LauncherUpdateInternalInfo,
-  receivedBytes: number,
-  totalBytes?: number,
-): LauncherUpdateDownloadProgress {
-  return {
-    phase,
-    assetName: update.assetName,
-    receivedBytes,
-    totalBytes,
-    percent: totalBytes
-      ? Math.min(100, Math.round((receivedBytes / totalBytes) * 1000) / 10)
-      : undefined,
-  };
-}
-
-async function writeDownloadChunk(
-  stream: WriteStream,
-  chunk: Buffer,
-): Promise<void> {
-  if (stream.write(chunk)) {
-    return;
-  }
-  await once(stream, "drain");
-}
-
-async function finishDownloadStream(stream: WriteStream): Promise<void> {
-  stream.end();
-  await once(stream, "finish");
-}
-
-async function downloadLauncherUpdate(
-  paths: RuntimePaths,
-  update: LauncherUpdateInternalInfo,
-  onProgress?: LauncherUpdateDownloadProgressCallback,
-): Promise<LauncherUpdateDownloadResult> {
-  if (!update.downloadUrl) throw new Error("没有可下载的安装包");
-  if ([update.downloadUrl, update.fallbackDownloadUrl].some((url) => url && !isOfficialLauncherDownloadUrl(url))) {
-    throw new Error("安装包只允许从 CNB 或 GitHub 官方仓库下载");
-  }
-  return withDownloadFallback(
-    [update.downloadUrl, update.fallbackDownloadUrl].filter((url): url is string => Boolean(url)),
-    (downloadUrl) => downloadLauncherUpdateFromUrl(paths, { ...update, downloadUrl }, onProgress),
-  );
-}
-
-async function downloadLauncherUpdateFromUrl(
-  paths: RuntimePaths,
-  update: LauncherUpdateInternalInfo,
-  onProgress?: LauncherUpdateDownloadProgressCallback,
-): Promise<LauncherUpdateDownloadResult> {
-  if (!update.downloadUrl || !update.assetName) {
-    throw new Error(`最新版本没有可下载的${launcherUpdatePackageLabel()}`);
-  }
-
-  const controller = new AbortController();
-  let timeout = setTimeout(() => controller.abort(), 15_000);
-  try {
-    const response = await fetch(update.downloadUrl, {
-      signal: controller.signal,
-    });
-    clearTimeout(timeout);
-    timeout = setTimeout(() => controller.abort(), 30_000);
-    if (!response.ok) {
-      throw new Error(`安装包下载失败: HTTP ${response.status}`);
-    }
-
-    if (!response.body) {
-      throw new Error("安装包下载失败：服务器没有返回可读取的内容");
-    }
-
-    const updatesRoot = getLauncherUpdateDownloadRoot(paths);
-    await mkdir(updatesRoot, { recursive: true });
-    const installerPath = join(
-      updatesRoot,
-      sanitizeDownloadFileName(update.assetName),
-    );
-    const partialPath = `${installerPath}.download`;
-    await rm(partialPath, { force: true }).catch(() => undefined);
-
-    const totalBytes =
-      parseContentLength(response.headers.get("content-length")) ??
-      update.assetSize;
-    const reader = response.body.getReader();
-    const stream = createWriteStream(partialPath);
-    const hash = createHash("sha256");
-    let receivedBytes = 0;
-    let lastProgressAt = 0;
-
-    const emitProgress = (
-      phase: LauncherUpdateDownloadProgress["phase"],
-      force = false,
-    ): void => {
-      if (!onProgress) {
-        return;
-      }
-      const now = Date.now();
-      if (!force && now - lastProgressAt < 120) {
-        return;
-      }
-      lastProgressAt = now;
-      onProgress(
-        launcherDownloadProgress(phase, update, receivedBytes, totalBytes),
-      );
-    };
-
-    emitProgress("downloading", true);
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) {
-          break;
-        }
-        if (!value) {
-          continue;
-        }
-        timeout.refresh();
-        const chunk = Buffer.from(value);
-        hash.update(chunk);
-        receivedBytes += chunk.length;
-        await writeDownloadChunk(stream, chunk);
-        emitProgress("downloading", receivedBytes === totalBytes);
-      }
-
-      await finishDownloadStream(stream);
-      if (update.assetSize && receivedBytes !== update.assetSize) {
-        throw new Error(
-          `安装包大小校验失败: ${receivedBytes} / ${update.assetSize}`,
-        );
-      }
-
-      if (update.sha256 && hash.digest("hex") !== update.sha256) {
-        throw new Error("安装包 SHA-256 校验失败");
-      }
-
-      await rm(installerPath, { force: true }).catch(() => undefined);
-      await rename(partialPath, installerPath);
-      emitProgress("starting", true);
-      return {
-        installerPath,
-        receivedBytes,
-        totalBytes,
-      };
-    } catch (error: unknown) {
-      await reader.cancel().catch(() => undefined);
-      const closed = stream.closed ? Promise.resolve() : new Promise<void>((resolve) => stream.once("close", resolve));
-      stream.destroy();
-      await closed;
-      await rm(partialPath, { force: true }).catch(() => undefined);
-      throw error;
-    }
-  } finally {
-    clearTimeout(timeout);
-    controller.abort();
-  }
 }
 
 function parsePackageVersion(version: string): ParsedVersionTag | undefined {
@@ -2359,7 +2186,7 @@ export function registerAppIpc({
 
       const download = await downloadLauncherUpdate(
         paths,
-        update,
+        { ...update, installerName: sanitizeDownloadFileName(update.assetName ?? "") },
         sendProgress,
       );
       await assertLauncherUpdateAllowed(serviceManager);
