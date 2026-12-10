@@ -2,13 +2,13 @@ MaiBot OneKey macOS — third-party materials
 
 This downstream retains MaiBotOneKey's GPL-3.0-only license. See the root LICENSE in this source archive.
 
-The Mac desktop shell includes Electron 45.2.3 (MIT), its Chromium/Node.js components, node-pty 1.1.0 (MIT), React and the packages pinned in bun.lock. The Mac runtime is separately pinned in runtime/electron-runtime.json; the Windows upstream Electron dependency remains in bun.lock. Their license files and package metadata are retained in the application distribution. Electron's Chromium license notices remain with the Electron distribution.
+The Mac desktop shell includes Electron 45.2.3 (MIT), its Chromium/Node.js components, node-pty 1.1.0 (MIT), React and the packages pinned in bun.lock. The Mac runtime is separately pinned in resources/macos/electron-runtime.json; the Windows upstream Electron dependency remains in bun.lock. Their license files and package metadata are retained in the application distribution. Electron's Chromium license notices remain with the Electron distribution.
 
 Vite collects the renderer's bundled JavaScript dependency notices in app.asar at out/renderer/third-party-licenses.md. Separately packaged npm dependencies retain their own provided notices in app.asar under node_modules.
 
 The fixed Python seed is CPython 3.13.18, distributed by Astral's python-build-standalone release 20261026. Python's LICENSE.txt and bundled package license directories are preserved under runtime/python. The seed additionally includes packaging 26.3 (Apache-2.0 OR BSD-2-Clause) and pip 26.2.2 with its bundled notices. The seed manifest records the fixed download hashes; the generated seed inventory records native library dependencies.
 
-Pixelify Sans is licensed under the SIL Open Font License. The full license accompanies this file as PixelifySans-OFL.txt.
+Pixelify Sans is licensed under the SIL Open Font License. The full license is retained in [src/renderer/src/assets/fonts/PixelifySans-OFL.txt](../../src/renderer/src/assets/fonts/PixelifySans-OFL.txt).
 
 The portable macOS Git 2.56.1 runtime is built from the unmodified official release source. Its GPL-2.0 license and bundled sha1dc/reftable notices are retained under runtime/git/share/licenses/git. The complete original source is included as runtime/git/share/onekey-source/git-2.56.1.tar.xz; the matching OneKey source contains the build instructions in scripts/release/macos/prepare-git.ts. The source checksum and native inventory accompany the runtime. Git links only to macOS system libraries and does not require Command Line Tools on the user's Mac.
 
