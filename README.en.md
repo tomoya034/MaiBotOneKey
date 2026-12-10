@@ -2,15 +2,19 @@
 
 [繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md)
 
-**Unofficial historical source archive | Apple Silicon (arm64) | GPL-3.0-only**
+**Unofficial development archive | Apple Silicon (arm64) | GPL-3.0-only**
 
-> This personal derivative of [Mai-with-u/MaiBotOneKey](https://github.com/Mai-with-u/MaiBotOneKey) is not an official release, endorsement or support channel. Use the [official releases](https://github.com/Mai-with-u/MaiBotOneKey/releases) for everyday installation. No installer or ongoing maintenance is offered here.
+> This personal derivative of [Mai-with-u/MaiBotOneKey](https://github.com/Mai-with-u/MaiBotOneKey) is not an official release, endorsement or support channel. Use the [official releases](https://github.com/Mai-with-u/MaiBotOneKey/releases) for everyday installation. This repository preserves past work; there are currently no plans for further development or maintenance.
 
 ## Background and results
 
-This port started before official macOS support, exploring Apple Silicon integration, safe updates, paired recovery and cross-platform data transfer. Independent development stopped when upstream shipped its Mac version. These results are preserved for reference, without asking upstream to adopt them.
+This port started before official macOS support, exploring Apple Silicon integration, safe updates, paired recovery and cross-platform data transfer. After upstream shipped its Mac version, I decided to preserve the work here rather than continue the port. Anyone interested may review, study or reuse it under the applicable licenses. Thanks to the original developers and contributors.
 
 Historical internal RC6: `0.1.0-beta.6` (build `0.1.101`), product revision `87ec309`. The curated modified source snapshot is `6fe1cae`, archived **2026-12-10**; it is not a bit-for-bit copy of the original distribution.
+
+## Historical test build
+
+RC6 is the internal test build completed during the port, not a new product launch. The installer is not public yet; if security and corresponding-source checks are satisfied, it will be preserved in this repository's [Releases](https://github.com/tomoya034/MaiBotOneKey/releases). The original build is ad-hoc signed and not Apple-notarized. Use an isolated environment for reference; it is not a replacement for official releases or existing instances.
 
 | Area | Result |
 | --- | --- |
