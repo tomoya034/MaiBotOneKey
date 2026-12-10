@@ -1,8 +1,8 @@
-import { MaiBotOverviewCard } from "./MaiBotOverviewCard";
 import { ChoiceCard } from "@/components/ui/choice-card";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { DataPanel } from "@/components/ui/surface";
 import { getDesktopSnapshot } from "@/lib/desktop-api";
+import { launcherUpdateCheckFeedback } from "@/lib/launcher-update-status";
 import { normalizeQqAccount } from "@shared/qq-account";
 import { maiBotUpdateErrorSummary } from "@shared/maibot-update-error";
 import { MESSAGE_PLATFORM_GUIDE_EVENT, MESSAGE_PLATFORM_GUIDE_REQUEST_KEY } from "@/lib/message-platform-guide";
@@ -38,6 +38,7 @@ import mai2DropImage from "@/assets/home-drops/mai2.png";
 import maiMascotImage from "@/assets/mai2.png";
 import futureRetroMascotImage from "@/assets/mai-fr.png";
 import type {
+  CompatibilityPolicyStatus,
   DesktopSnapshot,
   LauncherUpdateDownloadProgress,
   LauncherUpdateInfo,
@@ -551,12 +552,14 @@ function MessagePlatformConnectCard({
   );
 }
 
-function SolidUpgradeIcon(): React.JSX.Element {
+function SolidUpgradeIcon({ retro }: { retro: boolean }): React.JSX.Element {
   return (
     <svg aria-hidden className="size-5" fill="none" viewBox="0 0 24 24">
-      <path d="M12 21V7" stroke="currentColor" strokeWidth="6" />
-      <path d="M4 12 12 4" stroke="currentColor" strokeWidth="6" />
-      <path d="M20 12 12 4" stroke="currentColor" strokeWidth="6" />
+      {retro ? (
+        <path d="M12 21V7 M4 12 12 4 M20 12 12 4" stroke="currentColor" strokeWidth="6" />
+      ) : (
+        <path d="M12 2 22 12 18 16 15 13V22H9V13L6 16 2 12Z" fill="currentColor" />
+      )}
     </svg>
   );
 }
@@ -1027,23 +1030,27 @@ function ElasticMascot({
 }
 
 export function MessagePlatformPanel({
-  coreToolbarTarget,
   updateToolbarTarget,
   active,
+  updatesOnly = false,
   snapshot,
   onSnapshot,
   onOpenPluginConfig,
+  onOpenAdapterMarketplace,
+  onOpenAdapterManagement,
   onOpenTerminalSession,
   onStartService,
   onStopService,
   serviceActionBusy,
 }: {
-  coreToolbarTarget?: HTMLDivElement | null;
   updateToolbarTarget?: HTMLDivElement | null;
+  updatesOnly?: boolean;
   active: boolean;
   snapshot: DesktopSnapshot;
   onSnapshot: (snapshot: DesktopSnapshot) => void;
   onOpenPluginConfig: (pluginId: string) => void;
+  onOpenAdapterMarketplace: () => void;
+  onOpenAdapterManagement: () => void;
   onOpenTerminalSession: (sessionId: string) => void;
   onStartService: (id: ServiceId) => void;
   onStopService: (id: ServiceId) => void;
@@ -1069,7 +1076,10 @@ export function MessagePlatformPanel({
   const [mascotIntroOpen, setMascotIntroOpen] = useState(false);
   const [, setMascotClickCount] = useState(0);
   const [messagePlatformBackend, setMessagePlatformBackend] = useState<QqProtocol>("official");
-  const currentProtocol = snapshot.initState.qqProtocol ?? snapshot.initState.qqBackend ?? "napcat";
+  const coreOnly = snapshot.platform === "darwin" || snapshot.initState.coreOnly === true;
+  const currentProtocol = snapshot.initState.qqProtocol ?? snapshot.initState.qqBackend ?? "official";
+  const napCatInstalled = snapshot.initState.napCatInstalled === true;
+  const snowLumaInstalled = snapshot.initState.snowLumaInstalled === true;
   const [selectedProtocol, setSelectedProtocol] = useState<QqProtocol>(currentProtocol);
   useEffect(() => {
     setSelectedProtocol(currentProtocol);
@@ -1078,6 +1088,7 @@ export function MessagePlatformPanel({
   const [maibotChannel, setMaibotChannel] = useState<MaiBotUpdateChannel>("stable");
   const [napcatWebuiOpen, setNapcatWebuiOpen] = useState(false);
   const [qqWebuiPort, setQqWebuiPort] = useState(() => readQqWebuiPort(snapshot.initState.qqBackend, snapshot.services.find((service) => service.id === "napcat")?.url));
+  const [policyInfo,setPolicyInfo] = useState<CompatibilityPolicyStatus | null>(null);
   const [maibotTags, setMaibotTags] = useState<ModuleTagOption[]>([]);
   const [maibotRefsLoading, setMaibotRefsLoading] = useState(false);
   const [maibotVersionFetchProgress, setMaibotVersionFetchProgress] = useState<MaiBotVersionFetchProgress | null>(null);
@@ -1097,8 +1108,8 @@ export function MessagePlatformPanel({
   const qqBackendBusy = Boolean(snapshot.runtimeOperation) ||
     napcat?.status === "starting" || napcat?.status === "running" || napcat?.status === "stopping" || Boolean(napcat?.managed);
   const maibotUpdateBlocked =
-    maibot?.managed || maibot?.status === "starting" || maibot?.status === "running" || maibot?.status === "stopping";
-  const launcherUpdateBlocked = maibotUpdateBlocked || qqBackendBusy;
+    maibot?.status === "starting" || maibot?.status === "stopping" || (snapshot.platform !== "darwin" && (maibot?.managed || maibot?.status === "running"));
+  const launcherUpdateBlocked = maibotUpdateBlocked || Boolean(maibot?.managed) || maibot?.status === "running" || qqBackendBusy;
   const launcherCurrentTag = versionAsTag(launcherUpdateInfo?.currentVersion ?? snapshot.appVersion);
   const launcherLatestTag =
     launcherUpdateInfo?.latestTag
@@ -1115,7 +1126,7 @@ export function MessagePlatformPanel({
     && launcherLatestTag !== launcherDownloadTag,
   );
   const launcherUpdateAvailable =
-    launcherUpdateInfo?.available ?? (compareVersionText(launcherLatestTag, launcherCurrentTag) > 0);
+    !launcherUpdateInfo?.manualUpdateOnly && (launcherUpdateInfo?.available ?? (compareVersionText(launcherLatestTag, launcherCurrentTag) > 0));
   const maibotUpdateAvailable = compareVersionText(
     snapshot.moduleVersions.maibotLatestStableTag,
     snapshot.moduleVersions.maibotLocal,
@@ -1289,6 +1300,7 @@ export function MessagePlatformPanel({
         detail: "正在读取 MaiBot PyPI 包和 Dashboard 版本。",
         tone: "loading",
       });
+      if (snapshot.platform === "darwin") setPolicyInfo(await window.maibotDesktop.modules.compatibilityPolicy("status"));
       const refreshedSnapshot = await window.maibotDesktop.modules.refreshVersions();
       onSnapshot(refreshedSnapshot);
 
@@ -1411,15 +1423,8 @@ export function MessagePlatformPanel({
     try {
       const update = await window.maibotDesktop.launcher.checkUpdate();
       setLauncherUpdateInfo(update);
-      const latestLabel = update.latestTag ?? update.latestVersion ?? "";
-      const downloadLabel = update.downloadTag ?? update.downloadVersion ?? latestLabel;
-      toast.success(update.available
-        ? update.latestAssetUnavailable && latestLabel !== downloadLabel
-          ? `最新版本 ${latestLabel} 暂无当前平台安装包，可下载 ${downloadLabel}`
-          : `发现新版本 ${latestLabel}`
-        : update.latestAssetUnavailable
-          ? `最新版本 ${latestLabel} 暂无当前平台安装包`
-        : "启动器已是最新版本");
+      const feedback = launcherUpdateCheckFeedback(update);
+      toast[feedback.tone](feedback.message);
       await refreshSnapshot();
     } catch (nextError) {
       setError(messageFromError(nextError));
@@ -1450,7 +1455,7 @@ export function MessagePlatformPanel({
       const result = await window.maibotDesktop.launcher.downloadAndInstallUpdate();
       setLauncherUpdateInfo(result.update);
       if (result.willQuit) {
-        toast.success("安装包已打开，启动器即将退出");
+        toast.success("更新已准备，启动器即将退出");
         return;
       }
       setBusy(null);
@@ -1492,6 +1497,7 @@ export function MessagePlatformPanel({
   }, [snapshot.initState.qqAccount, snapshot.initState.qqBackend]);
 
   useEffect(() => {
+    if (updatesOnly) return;
     const openRequestedGuide = (event?: Event): void => {
       let request = (event as CustomEvent<QqBackend> | undefined)?.detail;
       try {
@@ -1502,7 +1508,7 @@ export function MessagePlatformPanel({
       } catch {
         if (!event) return;
       }
-      openMessagePlatformDialog(request);
+      if (!coreOnly) openMessagePlatformDialog(request);
     };
 
     openRequestedGuide();
@@ -1510,7 +1516,7 @@ export function MessagePlatformPanel({
     return () => {
       window.removeEventListener(MESSAGE_PLATFORM_GUIDE_EVENT, openRequestedGuide);
     };
-  }, [openMessagePlatformDialog]);
+  }, [coreOnly, openMessagePlatformDialog, updatesOnly]);
 
   const closeMessagePlatformDialog = useCallback(() => {
     if (busy === "message-platform:setup") return;
@@ -1625,8 +1631,7 @@ export function MessagePlatformPanel({
     setError(null);
     try {
       if (selectedProtocol === "snowluma") {
-        await window.maibotDesktop.protocols.setQqAccount({ qqAccount: targetAccount, qqBackend: "snowluma" });
-        await window.maibotDesktop.init.repair();
+        await saveQqProtocol("snowluma");
         await window.maibotDesktop.services.start("napcat");
         setQqWebuiPort(readQqWebuiPort("snowluma"));
       } else {
@@ -1672,7 +1677,7 @@ export function MessagePlatformPanel({
         : {
             phase: "failed",
             percent: current?.percent ?? 0,
-            label: "MaiBot 更新失败",
+            label: raw.includes("已取消") ? "更新已取消" : "MaiBot 更新失败",
             detail: message,
             errorDetails: raw,
             updatedAt: Date.now(),
@@ -1685,7 +1690,29 @@ export function MessagePlatformPanel({
     selectedMaiBotTarget,
   ]);
 
-  const messagePlatformCard = snapshot.initState.qqProtocol === "official" ? (
+  const messagePlatformCard = coreOnly ? (
+    <section className={cn("grid gap-3 p-4", useRetroStyle ? "retro-panel" : "rounded-lg border border-border bg-card")}>
+      <p role="status" className="text-sm">{snapshot.initState.optionalComponents?.find(component => component.id === qqBackend)?.reason
+        ?? "macOS 暂不支持本地 QQ 协议端。MaiBot Core、WebUI 和本地试聊可独立使用。"}</p>
+      <p className="text-sm">在官方 Dashboard 安装及配置适配器。外部协议服务使用对应适配器的连接设置。</p>
+      <div className="flex flex-wrap gap-2">
+        <Button onClick={onOpenAdapterMarketplace} size="sm" variant="secondary">打开插件市场</Button>
+        <Button onClick={onOpenAdapterManagement} size="sm" variant="secondary">打开适配器管理</Button>
+      </div>
+      {(messagePlatformConfigured && currentProtocol !== "official") || snapshot.initState.qqAccount ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-sm">已保存的 {qqBackend === "snowluma" ? "SnowLuma" : "NapCat"} 设置{snapshot.initState.qqAccount ? ` · QQ ${snapshot.initState.qqAccount}` : ""}</p>
+          <Button onClick={() => onOpenPluginConfig(adapterPluginId)} size="sm" variant="secondary">查看适配器设置</Button>
+        </div>
+      ) : null}
+      {currentProtocol === "official" || snapshot.initState.qqOfficialConfigured ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-sm">QQ 官方适配器</p>
+          <Button onClick={() => onOpenPluginConfig(QQ_OFFICIAL_ADAPTER_PLUGIN_ID)} size="sm" variant="secondary">查看官方适配器设置</Button>
+        </div>
+      ) : null}
+    </section>
+  ) : snapshot.initState.qqProtocol === "official" ? (
     <section className={cn("flex items-center justify-between gap-4 p-4", useRetroStyle ? "retro-panel" : "rounded-lg border border-border bg-card")}>
       <h2 className="text-xl font-semibold">QQ 官方适配器</h2>
       <Button onClick={() => onOpenPluginConfig(QQ_OFFICIAL_ADAPTER_PLUGIN_ID)} size="sm" variant="secondary">配置</Button>
@@ -1754,14 +1781,6 @@ export function MessagePlatformPanel({
 
   return (
     <>
-      {coreToolbarTarget ? createPortal(
-        <MaiBotOverviewCard
-          localVersion={snapshot.moduleVersions.maibotLocal}
-          launcherVersion={snapshot.appVersion}
-          retro={useRetroStyle}
-        />,
-        coreToolbarTarget,
-      ) : null}
       {updateToolbarTarget ? createPortal(
         <Button
           aria-label="更新 MaiBot"
@@ -1775,20 +1794,20 @@ export function MessagePlatformPanel({
           {compareVersionText(snapshot.moduleVersions.maibotLatestStableTag, snapshot.moduleVersions.maibotLocal) > 0 ? (
             <span className="absolute right-0 top-0 size-1.5 rounded-full bg-warning" />
           ) : null}
-          {busy === "maibot:update" ? <Loader2 className="animate-spin" /> : <SolidUpgradeIcon />}
+          {busy === "maibot:update" ? <Loader2 className="animate-spin" /> : <SolidUpgradeIcon retro={useRetroStyle} />}
         </Button>,
         updateToolbarTarget,
       ) : null}
-      <div className={cn("relative h-full overflow-auto px-5 py-4", !useRetroStyle && "bg-background", active ? "block" : "hidden")}>
+      {!updatesOnly ? <div className={cn("relative h-full overflow-auto px-5 py-4", !useRetroStyle && "bg-background", active ? "block" : "hidden")}>
         <div className="mx-auto w-full max-w-5xl pb-40">
           {messagePlatformCard}
-          {messagePlatformConfigured || snapshot.initState.qqProtocol === "official" ? (
+          {!coreOnly && (messagePlatformConfigured || snapshot.initState.qqProtocol === "official") ? (
             <>
               <section className={cn("mt-4 flex flex-wrap items-center justify-between gap-3 p-4", useRetroStyle ? "retro-panel" : "rounded-lg border border-border bg-card")}>
                 <div className="min-w-0 flex-1">
                   <h2 className="text-sm font-semibold">协议端选择</h2>
                   <p className="mt-1 text-xs text-muted-foreground">
-                    {selectedProtocol === "snowluma" ? "使用 SnowLuma 注入 QQ 进程。" : selectedProtocol === "official" ? "直连 QQ 开放平台，使用 AppID 和 AppSecret 配置。" : "使用 NapCat 启动 QQ 与 OneBot 连接。"}
+                    {selectedProtocol === "snowluma" ? "使用 SnowLuma 注入 QQ 进程。" : selectedProtocol === "official" ? "直连 QQ 开放平台，使用 AppID 和 AppSecret 配置。" : "沿用已安装的 NapCat 连接 QQ 与 MaiBot。"}
                   </p>
                 </div>
                 <SegmentedControl
@@ -1797,7 +1816,7 @@ export function MessagePlatformPanel({
                   value={selectedProtocol}
                   onValueChange={setSelectedProtocol}
                   disabled={busy !== null}
-                  options={([{ value: "napcat", label: "NapCat" }, { value: "snowluma", label: "SnowLuma" }, { value: "official", label: "官方QQ" }] as const).map((option) => ({ ...option, disabled: qqBackendBusy && option.value !== currentProtocol }))}
+                  options={([{ value: "napcat", label: "NapCat" }, { value: "snowluma", label: "SnowLuma" }, { value: "official", label: "官方QQ" }] as const).filter(({ value }) => value === "official" || (value === "napcat" ? napCatInstalled : snowLumaInstalled)).map((option) => ({ ...option, disabled: qqBackendBusy && option.value !== currentProtocol }))}
                 />
                 <Button disabled={busy !== null || qqBackendBusy || (selectedProtocol === currentProtocol && (selectedProtocol === "official" ? snapshot.initState.qqOfficialConfigured : Boolean(normalizeQqAccount(snapshot.initState.qqAccount))))} onClick={() => void saveProtocolSelection()} size="sm" variant="secondary">
                   {busy === "message-platform:protocol" ? <Loader2 className="animate-spin" /> : <PackageCheck />}
@@ -1813,8 +1832,8 @@ export function MessagePlatformPanel({
                     注意
                   </h2>
                   <div className="space-y-3 text-sm leading-relaxed">
-                    <p><strong className="font-bold">NapCat一键配置可能在未来一键包被移除</strong>，推荐使用<strong className="font-bold">Snowluma或官方QQ bot平台</strong>连接。</p>
-                    <p>不过NapCat连接方法仍旧可以，你可以单独部署NapCat，使用Snowluma适配器连接到MaiBot</p>
+                    <p><strong className="font-bold">NapCat 仅支持继续使用已有客户端</strong>，推荐使用<strong className="font-bold">官方 QQ 开放平台</strong>连接。</p>
+                    <p>不过NapCat连接方法仍旧可以，你可以单独部署NapCat，通过 OneBot 适配器连接到 MaiBot</p>
                   </div>
                 </aside>
               ) : null}
@@ -1835,7 +1854,7 @@ export function MessagePlatformPanel({
         ) : (
           <ElasticMascot onSecretTap={handleMascotSecretTap} />
         )}
-      </div>
+      </div> : null}
       <Dialog open={mascotIntroOpen} onOpenChange={setMascotIntroOpen}>
         <DialogContent size="md">
           <DialogHeader
@@ -1875,7 +1894,7 @@ export function MessagePlatformPanel({
       </Dialog>
 
       <Dialog
-        open={messagePlatformDialogOpen}
+        open={!coreOnly && messagePlatformDialogOpen}
         onOpenChange={(next) => {
           if (!next) closeMessagePlatformDialog();
         }}
@@ -1888,24 +1907,24 @@ export function MessagePlatformPanel({
                 {error}
               </div>
             ) : null}
-            <div className="grid gap-2 sm:grid-cols-3">
+            <div className={cn("grid gap-2", snowLumaInstalled && napCatInstalled ? "sm:grid-cols-3" : snowLumaInstalled || napCatInstalled ? "sm:grid-cols-2" : "")}>
               {([
                 {
                   backend: "snowluma",
                   title: "QQ-SnowLuma",
-                  description: "使用最新Snowluma连接QQ，需要下载QQ并登录，使用WS连接到MaiBot",
+                  description: "沿用已安装的 SnowLuma，通过 OneBot 连接 QQ 和 MaiBot。",
                 },
                 {
                   backend: "napcat",
                   title: "QQ-NapCat",
-                  description: "通过NapCat连接QQ，不需要额外下载QQ客户端，直接扫码登录，使用WS连接到MaiBot",
+                  description: "沿用已安装的 NapCat 连接 QQ 和 MaiBot。",
                 },
                 {
                   backend: "official",
                   title: "QQ-官方适配器",
                   description: "直连 QQ 开放平台，无需 QQ 客户端，使用 AppID 和 AppSecret 配置。",
                 },
-              ] as const).map((option) => (
+              ] as const).filter(({ backend }) => backend === "official" || (backend === "napcat" ? napCatInstalled : snowLumaInstalled)).map((option) => (
                 <ChoiceCard
                   selected={messagePlatformBackend === option.backend}
                   layout="stack"
@@ -2005,7 +2024,7 @@ export function MessagePlatformPanel({
       </Dialog>
 
       <Dialog
-        open={updateDialog !== null}
+        open={updateDialog !== null && (!updatesOnly || snapshot.startupAgreement.isDismissed)}
         onOpenChange={(next) => {
           if (
             !next
@@ -2082,12 +2101,12 @@ export function MessagePlatformPanel({
                 ) : null}
                 <DataPanel className="grid gap-2 text-xs">
                   <DetailRow label="本地版本" value={launcherCurrentTag} retro={useRetroStyle} />
-                  <DetailRow label="最新版本" value={launcherLatestTag} retro={useRetroStyle} />
+                  <DetailRow label={launcherUpdateInfo?.manualUpdateOnly ? "更新方式" : "最新版本"} value={launcherUpdateInfo?.manualUpdateOnly ? "手动替换 App" : launcherLatestTag} retro={useRetroStyle} />
                   {launcherUsesFallbackAsset ? (
                     <DetailRow label="可用版本" value={launcherDownloadTag} retro={useRetroStyle} />
                   ) : null}
                   <div className="my-1 border-t border-border/70" />
-                  <DetailRow label="发布版本" value={launcherUpdateInfo?.releaseName ?? launcherLatestTag} retro={useRetroStyle} />
+                  {!launcherUpdateInfo?.manualUpdateOnly ? <DetailRow label="发布版本" value={launcherUpdateInfo?.releaseName ?? launcherLatestTag} retro={useRetroStyle} /> : null}
                   <DetailRow label="安装包" value={launcherUpdateInfo?.assetName} retro={useRetroStyle} />
                   <DetailRow label="大小" value={formatFileSize(launcherUpdateInfo?.assetSize)} retro={useRetroStyle} />
                   <DetailRow label="更新源" value={launcherUpdateInfo?.source ?? snapshot.appLatestSource} retro={useRetroStyle} />
@@ -2102,6 +2121,9 @@ export function MessagePlatformPanel({
                 ) : null}
                 {launcherDownloadProgress ? (
                   <LauncherDownloadProgressDetails progress={launcherDownloadProgress} />
+                ) : null}
+                {launcherUpdateInfo?.installMode === "native-quit" ? (
+                  <p className="text-xs text-muted-foreground">下载完成后会正常退出并安装新版，完成后请从应用图示重新打开。</p>
                 ) : null}
                 {launcherUpdateInfo?.releaseNotes ? (
                   <DataPanel className="grid gap-2">
@@ -2123,7 +2145,7 @@ export function MessagePlatformPanel({
                   {busy === "launcher:check" ? <Loader2 className="animate-spin" /> : <RefreshCw />}
                   检查更新
                 </Button>
-                <Button disabled={busy !== null} onClick={openLauncherRelease} size="sm" variant="secondary">
+                <Button disabled={busy !== null || Boolean(snapshot.platform === "darwin" && !launcherUpdateInfo?.releaseUrl)} onClick={openLauncherRelease} size="sm" variant="secondary">
                   <ExternalLink />
                   查看更新
                 </Button>
@@ -2133,7 +2155,7 @@ export function MessagePlatformPanel({
                   size="sm"
                 >
                   {busy === "launcher:update" ? <Loader2 className="animate-spin" /> : <Download />}
-                  {launcherUsesFallbackAsset ? "下载可用版本" : "下载并打开"}
+                  {launcherUpdateInfo?.installMode === "native-quit" ? "下载并退出安装" : launcherUsesFallbackAsset ? "下载可用版本" : "下载并打开"}
                 </Button>
               </DialogFooter>
             </>
@@ -2161,10 +2183,11 @@ export function MessagePlatformPanel({
                       </Button>
                     </DropdownMenu.Trigger>
                     <DropdownMenu.Portal>
-                      <DropdownMenu.Content align="end" className={cn("z-[110] max-h-64 min-w-40 overflow-y-auto border border-border bg-popover p-1 text-sm text-popover-foreground shadow-lg", useRetroStyle ? "rounded-none" : "rounded-md")} sideOffset={4}>
+                      <DropdownMenu.Content align="end" className={cn("app-service-menu z-[110] max-h-64 min-w-40 overflow-y-auto border border-border bg-popover p-1 text-sm text-popover-foreground shadow-lg", useRetroStyle ? "rounded-none" : "rounded-md")} sideOffset={4}>
                         <DropdownMenu.RadioGroup
                           value={selectedMaiBotTarget?.name ?? ""}
                           onValueChange={(version) => {
+                            setError(null);
                             setMaibotModuleUpdateProgress(null);
                             setMaibotModuleUpdateLogs([]);
                             setSelectedMaiBotTag(version);
@@ -2184,13 +2207,26 @@ export function MessagePlatformPanel({
                 </div>
               </div>
               <DetailRow label="版本查询源" value={snapshot.moduleVersions.maibotRemoteSource ?? maibotUpdateInfo?.source} retro={useRetroStyle} />
+              {snapshot.platform === "darwin" ? <>
+                <DetailRow label="更新管理" value="OneKey 独立环境／Core、Dashboard 与资料配对验证" retro={useRetroStyle} />
+                <DetailRow label="相容性政策" value={policyInfo ? `${policyInfo.authority} / serial ${policyInfo.serial}${policyInfo.expiresAt ? ` / 有效至 ${policyInfo.expiresAt}` : " / 内置组合"}` : "政策尚未读取"} retro={useRetroStyle} />
+                {policyInfo ? <DetailRow label="已审查 Core" value={policyInfo.versions.join("、")} retro={useRetroStyle} /> : null}
+                <div className="flex flex-wrap gap-2">
+                  {(["refresh","import"] as const).map(action => <Button key={action} size="sm" variant="secondary" disabled={busy !== null} onClick={async()=>{
+                    setBusy("maibot:policy");setError("");
+                    try { const info=await window.maibotDesktop!.modules.compatibilityPolicy(action);if(info)setPolicyInfo(info); }
+                    catch(error){setError(String(error));}finally{setBusy(null);}
+                  }}>{action === "refresh" ? "更新相容性政策" : "匯入已簽署政策"}</Button>)}
+                </div>
+                {policyInfo && !policyInfo.onlineConfigured ? <p className="text-muted-foreground">私人 Alpha 尚無線上政策發布服務；僅接受內置信任金鑰驗證的政策檔案。</p> : null}
+              </> : null}
               {snapshot.moduleVersions.maibotRemoteError ? (
                 <DetailRow label="远端错误" value={snapshot.moduleVersions.maibotRemoteError} retro={useRetroStyle} />
               ) : null}
             </DataPanel>
             {maibotUpdateBlocked ? (
               <div className={cn("border border-warning/40 bg-warning/15 px-3 py-2 text-xs", useRetroStyle ? "rounded-sm" : "rounded-lg")}>
-                请先停止 MaiBot Core，再执行更新。
+                {snapshot.platform === "darwin" ? "OneKey 正在等待 Core 安全停止，完成后会继续更新。" : "请先停止 MaiBot Core，再执行更新。"}
               </div>
             ) : null}
             {maibotModuleUpdateProgress || maibotVersionFetchProgress ? <div className={cn("transition-[height] duration-200 motion-reduce:transition-none", maibotModuleUpdateProgress?.phase === "failed" ? "min-h-40" : maibotModuleUpdateProgress ? "h-40" : "h-20")}>
@@ -2241,7 +2277,7 @@ export function MessagePlatformPanel({
                     )}
                     title={maibotModuleUpdateProgress.detail}
                   >
-                    {maibotModuleUpdateProgress.detail ?? "正在执行更新任务。"}
+                    {maibotModuleUpdateProgress.detail ?? (maibotModuleUpdateProgress.phase === "completed" ? "实际启动与资料验证已完成。" : "正在执行更新任务。")}
                   </p>
                   {maibotModuleUpdateProgress.phase === "failed" && maibotModuleUpdateProgress.errorDetails ? (
                     <details className="min-w-0 text-muted-foreground">
@@ -2315,19 +2351,21 @@ export function MessagePlatformPanel({
                 {snapshot.paths.maibotDevMode === "source" ? "源码调试模式" : busy === "maibot:update"
                   ? "更新中"
                   : maibotTargetIsCurrent
-                    ? "重新安装当前版本"
+                    ? snapshot.platform === "darwin" ? "验证当前版本" : "重新安装当前版本"
                     : snapshot.moduleVersions.maibotDeploymentMode === "source" ? "迁移到 PyPI"
                       : !snapshot.moduleVersions.maibotLocal ? "安装 MaiBot"
                         : compareVersionText(selectedMaiBotTarget?.name, snapshot.moduleVersions.maibotLocal) > 0 ? "更新 MaiBot"
                           : compareVersionText(selectedMaiBotTarget?.name, snapshot.moduleVersions.maibotLocal) < 0 ? "切换到所选版本"
                             : "重新安装当前版本"}
               </Button>
+              {snapshot.platform === "darwin" && busy === "maibot:update" ? <Button size="sm" variant="secondary" onClick={() => void window.maibotDesktop?.modules.cancelMaiBotUpdate()}>取消更新</Button> : null}
               {snapshot.moduleVersions.maibotCanRollback ? <Button
                 disabled={busy !== null || maibotUpdateBlocked}
                 size="sm" variant="secondary"
                 onClick={() => {
-                  if (!window.confirm("恢复上一运行环境，并用更新前快照替换当前配置、数据和插件？更新后的这些数据将被替换。")) return;
+                  if (!window.confirm("恢复上一 Core／Dashboard 配对环境及更新前的 config、data、plugins、host／bots 快照（若存在）？当前资料会另存于交易目录后替换。外部插件服务状态不包含在本机回退范围内。")) return;
                   setBusy("maibot:update");
+                  setError(null);
                   void window.maibotDesktop?.modules.rollbackMaiBot()
                     .then(() => refreshSnapshot()).then(() => toast.success("已恢复上一环境及实例数据"))
                     .catch((nextError: unknown) => setError(messageFromError(nextError)))
@@ -2345,7 +2383,7 @@ export function MessagePlatformPanel({
       </Dialog>
 
       <QqWebuiDialog
-        open={napcatWebuiOpen}
+        open={!coreOnly && napcatWebuiOpen}
         onOpenChange={setNapcatWebuiOpen}
         backend={qqBackend}
         url={currentQqWebuiUrl}

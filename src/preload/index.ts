@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer } from "electron";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { MessagePlatformLoginInfo, QqProtocol, QqProtocolOptions, QqComponentUpgradeId } from "../shared/contracts";
+import type { MessagePlatformLoginInfo, QqProtocol, QqProtocolOptions } from "../shared/contracts";
 import type {
   CloseAction,
   AppIconId,
@@ -15,11 +15,6 @@ import type {
   LauncherUpdateApplyResult,
   LauncherUpdateInfo,
   LogEntry,
-  LocalChatConnectionState,
-  LocalChatConnectRequest,
-  LocalChatEvent,
-  LocalChatMessageEvent,
-  LocalChatSendRequest,
   LauncherResetResult,
   LauncherUpdateDownloadProgress,
   MaiBotConfigFileName,
@@ -53,7 +48,6 @@ import type {
   PtyStopRequest,
   QqBackend,
   QqAccountSetupRequest,
-  QqComponentUpgradeResult,
   RuntimeResourcePathChangeResult,
   RuntimeResourcePathKey,
   ResourcePathMode,
@@ -64,7 +58,6 @@ import type {
   ServiceDescriptor,
   ServiceId,
   ServiceStartupSettings,
-  SnowLumaResetResult,
   SourceSettings,
   SourceSettingsUpdate,
   StartupAgreementDismissResult,
@@ -129,6 +122,7 @@ const desktopBridge: DesktopBridge = {
       ipcRenderer.invoke("desktop:window:setMiniMode", enabled) as Promise<WindowState>,
     minimize: () => ipcRenderer.invoke("desktop:window:minimize") as Promise<void>,
     toggleMaximize: () => ipcRenderer.invoke("desktop:window:toggleMaximize") as Promise<WindowState>,
+    toggleFullscreen: () => ipcRenderer.invoke("desktop:window:toggleFullscreen") as Promise<WindowState>,
     close: () => ipcRenderer.invoke("desktop:window:close") as Promise<void>,
     startResize: (edge: WindowResizeEdge, screenX: number, screenY: number) =>
       ipcRenderer.invoke("desktop:window:startResize", edge, screenX, screenY) as Promise<WindowState>,
@@ -144,6 +138,7 @@ const desktopBridge: DesktopBridge = {
     getMaiBotSetupStatus: () => ipcRenderer.invoke("init:getMaiBotSetupStatus") as Promise<MaiBotSetupStatus>,
     repair: () =>
       ipcRenderer.invoke("init:repair") as Promise<InitRepairResult>,
+    repairCorePorts: () => ipcRenderer.invoke("init:repairCorePorts") as Promise<{ changed: boolean; detail: string }>,
   },
   protocols: {
     getLoginInfo: () => ipcRenderer.invoke("protocols:getLoginInfo") as Promise<MessagePlatformLoginInfo>,
@@ -153,10 +148,6 @@ const desktopBridge: DesktopBridge = {
       ipcRenderer.invoke("protocols:setQqBackend", backend) as Promise<InitState>,
     setQqAccount: (request: QqAccountSetupRequest) =>
       ipcRenderer.invoke("protocols:setQqAccount", request) as Promise<InitState>,
-    resetSnowLuma: () =>
-      ipcRenderer.invoke("protocols:resetSnowLuma") as Promise<SnowLumaResetResult>,
-    upgradeQqComponents: (component?: QqComponentUpgradeId) =>
-      ipcRenderer.invoke("protocols:upgradeQqComponents", component) as Promise<QqComponentUpgradeResult>,
   },
   adapters: {
     syncQqConnections: () => ipcRenderer.invoke("adapters:syncQqConnections") as Promise<InitRepairResult>,
@@ -167,9 +158,10 @@ const desktopBridge: DesktopBridge = {
   },
   agreements: {
     getState: () => ipcRenderer.invoke("agreements:getState") as Promise<StartupAgreementState>,
-    dismiss: () => ipcRenderer.invoke("agreements:dismiss") as Promise<StartupAgreementDismissResult>,
+    dismiss: (digest) => ipcRenderer.invoke("agreements:dismiss", digest) as Promise<StartupAgreementDismissResult>,
   },
   modules: {
+    compatibilityPolicy: (action) => ipcRenderer.invoke("modules:compatibilityPolicy", action),
     refreshVersions: () =>
       ipcRenderer.invoke("modules:refreshVersions") as Promise<DesktopSnapshot>,
     checkMaiBotUpdate: (target: ModuleUpdateTarget) =>
@@ -177,6 +169,7 @@ const desktopBridge: DesktopBridge = {
     updateMaiBot: (target?: ModuleUpdateTarget) =>
       ipcRenderer.invoke("modules:updateMaibot", target) as Promise<ModuleUpdateResult>,
     rollbackMaiBot: () => ipcRenderer.invoke("modules:rollbackMaibot") as Promise<void>,
+    cancelMaiBotUpdate: () => ipcRenderer.invoke("modules:cancelMaibotUpdate") as Promise<boolean>,
     onMaiBotUpdateProgress: (callback: (progress: MaiBotModuleUpdateProgress) => void) =>
       onIpc("modules:maibot-update-progress", callback),
     listMaiBotTags: () => ipcRenderer.invoke("modules:listMaibotTags") as Promise<ModuleTagOption[]>,
@@ -191,6 +184,10 @@ const desktopBridge: DesktopBridge = {
       ipcRenderer.invoke("data:importMaibotBackup") as Promise<MaiBotBackupImportResult | null>,
     cancelMaiBotBackupOperation: () =>
       ipcRenderer.invoke("data:cancelMaibotBackupOperation") as Promise<boolean>,
+    inspectCoreArchive: () => ipcRenderer.invoke("data:inspectCoreArchive"),
+    importCoreArchiveToNewTest: (token: string) => ipcRenderer.invoke("data:importCoreArchiveToNewTest", token),
+    cancelCoreImport: () => ipcRenderer.invoke("data:cancelCoreImport"),
+    onCoreImportProgress: callback => onIpc("data:core-import-progress", callback),
     importMaiBotDatabase: () =>
       ipcRenderer.invoke("data:importMaibotDb") as Promise<MaiBotDataImportResult | null>,
     importMaiBotConfig: (fileName: MaiBotConfigFileName) =>
@@ -241,14 +238,19 @@ const desktopBridge: DesktopBridge = {
       ipcRenderer.invoke("pythonDeps:installVersion", request) as Promise<PythonPackageInstallResult>,
   },
   services: {
-    start: (serviceId: ServiceId) =>
-      ipcRenderer.invoke("services:start", serviceId) as Promise<ServiceDescriptor>,
-    stop: (serviceId: ServiceId) =>
-      ipcRenderer.invoke("services:stop", serviceId) as Promise<ServiceDescriptor>,
+    start: (serviceId: ServiceId, expectedBotId?: string) =>
+      ipcRenderer.invoke("services:start", serviceId, expectedBotId) as Promise<ServiceDescriptor>,
+    stop: (serviceId: ServiceId, expectedBotId?: string) =>
+      ipcRenderer.invoke("services:stop", serviceId, expectedBotId) as Promise<ServiceDescriptor>,
     restart: (serviceId: ServiceId) =>
       ipcRenderer.invoke("services:restart", serviceId) as Promise<ServiceDescriptor>,
     startAll: () => ipcRenderer.invoke("services:startAll") as Promise<ServiceDescriptor[]>,
     stopAll: () => ipcRenderer.invoke("services:stopAll") as Promise<ServiceDescriptor[]>,
+    selectMaiBotInstance: (botId: string | null) =>
+      ipcRenderer.invoke("services:selectMaiBotInstance", botId) as Promise<void>,
+    startMaiBotHost: () => ipcRenderer.invoke("services:startMaiBotHost") as Promise<ServiceDescriptor>,
+    prepareMaiBotWebui: () => ipcRenderer.invoke("services:prepareMaiBotWebui") as Promise<ServiceDescriptor>,
+    stopMaiBotHost: () => ipcRenderer.invoke("services:stopMaiBotHost") as Promise<ServiceDescriptor>,
     refresh: () => ipcRenderer.invoke("services:refresh") as Promise<ServiceDescriptor[]>,
     saveCommandConfig: (config: ServiceCommandUpdate) =>
       ipcRenderer.invoke("services:saveCommandConfig", config) as Promise<ServiceCommandConfig[]>,
@@ -278,16 +280,6 @@ const desktopBridge: DesktopBridge = {
     list: () => ipcRenderer.invoke("logs:list") as Promise<LogEntry[]>,
     clear: () => ipcRenderer.invoke("logs:clear") as Promise<void>,
     onEntry: (callback: (entry: LogEntry) => void) => onIpc("logs:entry", callback),
-  },
-  localChat: {
-    connect: (request?: LocalChatConnectRequest) =>
-      ipcRenderer.invoke("localChat:connect", request) as Promise<LocalChatConnectionState>,
-    disconnect: () => ipcRenderer.invoke("localChat:disconnect") as Promise<void>,
-    send: (request: LocalChatSendRequest) =>
-      ipcRenderer.invoke("localChat:send", request) as Promise<LocalChatMessageEvent>,
-    listMessages: (request?: LocalChatConnectRequest) =>
-      ipcRenderer.invoke("localChat:listMessages", request) as Promise<LocalChatMessageEvent[]>,
-    onEvent: (callback: (event: LocalChatEvent) => void) => onIpc("localChat:event", callback),
   },
   pty: {
     start: (request: PtyStartRequest) =>

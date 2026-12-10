@@ -13,6 +13,8 @@ import type { RuntimePaths, RuntimeResourcePathChangeResult, RuntimeResourcePath
 import { applyRuntimeResourcePaths, LEGACY_RESOURCE_LOCATION_FILE, RESOURCE_PATHS_FILE } from "./runtime-resource-paths";
 import { RuntimeOperationLock } from "./runtime-operation-lock";
 import { readMaiBotDeployment } from "./maibot-deployment-state";
+import { macManagedLayoutProblem } from "./macos-runtime-layout";
+import { hasInstalledNapCat, hasInstalledSnowLuma } from "./protocol-backend-manager";
 
 function canonicalPath(path: string): string {
   const absolute = resolve(path);
@@ -114,6 +116,9 @@ export class ResourceLocationManager extends EventEmitter {
   }
 
   withRuntimeActivity<T>(action: () => Promise<T>): Promise<T> { return this.operationLock.shared(action); }
+  withDataOperation<T>(assertStopped: () => void, action: () => Promise<T>): Promise<T> {
+    return this.operationLock.exclusive("处理 MaiBot 数据", assertStopped, action);
+  }
   withDeploymentOperation<T>(action: () => Promise<T>): Promise<T> {
     return this.operationLock.exclusive("更新 MaiBot 环境", () => {}, action);
   }
@@ -134,17 +139,21 @@ export class ResourceLocationManager extends EventEmitter {
   }
 
   getPathConfigs(): RuntimeResourcePathConfig[] {
-    return RESOURCE_KEYS.map((key) => {
+    return this.activeResourceKeys().map((key) => {
       const value = this.getPath(key), defaultValue = this.getDefaultPath(key);
       return { key, label: `${labelForKey(key)}${this.paths.instanceRegistryRoot && key !== "maibot" ? "（启动器共用）" : ""}`, value, defaultValue, customized: !samePath(value, defaultValue) };
     });
+  }
+
+  private activeResourceKeys(): RuntimeResourcePathKey[] {
+    return RESOURCE_KEYS.filter((key) => key === "maibot" || (key === "napcat" ? hasInstalledNapCat(this.paths) : hasInstalledSnowLuma(this.paths)));
   }
 
   acquireInitialLock(): ResourceLockAcquireResult {
     this.assertUniquePathSet(this.currentPathSet());
     if (!this.lockEnabled) return { acquired: true };
     const acquired: ResourceLock[] = [];
-    for (const key of RESOURCE_KEYS) {
+    for (const key of this.activeResourceKeys()) {
       const result = this.acquireLockForPath(key, this.getPath(key));
       if (!result.acquired) { for (const lock of acquired) lock.release(); return result; }
       if (result.lock) acquired.push(result.lock);
@@ -210,6 +219,9 @@ export class ResourceLocationManager extends EventEmitter {
       new InstanceRegistry(this.paths.instanceRegistryRoot).assertAvailable(paths, this.paths.activeInstanceId, []);
     }
     const target = paths[key];
+    if (this.paths.appBundleRoot && (samePath(target, this.paths.appBundleRoot) || isPathNestedEitherWay(target, this.paths.appBundleRoot))) {
+      throw new Error("组件目录必须位于 App bundle 外，不能修改已签章的程序。");
+    }
     if (this.paths.instanceRegistryRoot && !samePath(target, this.getPath(key))) {
       for (const protectedRoot of [this.paths.instanceRegistryRoot, ...(!samePath(target, this.getDefaultPath(key)) ? [this.paths.installRoot] : [])]) {
         if (samePath(target, protectedRoot) || isPathNestedEitherWay(target, protectedRoot)) throw new Error("组件目录不能包含程序或启动器配置，也不能放入这些目录内。");
@@ -235,6 +247,11 @@ export class ResourceLocationManager extends EventEmitter {
     let valid: boolean, hint: string;
     if (key === "maibot") {
       const deployment = readMaiBotDeployment(path);
+      if (process.platform === "darwin" && deployment?.workspace) {
+        const problem = macManagedLayoutProblem(path, deployment);
+        if (problem) throw new Error(problem);
+        return;
+      }
       valid = deployment ? await file("config/bot_config.toml") && await file("config/model_config.toml")
         : await file("bot.py") && await dir("src");
       hint = "MaiBot 部署记录与 config 配置，或源码 bot.py 和 src";
@@ -295,7 +312,7 @@ export class ResourceLocationManager extends EventEmitter {
   }
   private async prepare(key: RuntimeResourcePathKey, targetText: string, mode: ResourcePathMode, signal: AbortSignal, initializeDefault = false): Promise<PreparedPath> {
     if (key === "maibot" && this.paths.maibotDevMode === "source") throw new Error("源码调试目录由 --source 指定，请退出后使用新的源码路径启动");
-    if (!RESOURCE_KEYS.includes(key) || !["copy", "existing"].includes(mode)) throw new Error("无效的目录操作");
+    if (!this.activeResourceKeys().includes(key) || !["copy", "existing"].includes(mode)) throw new Error("无效的目录操作");
     const target = this.normalizeTargetPath(targetText), source = this.getPath(key);
     this.assertCanUsePathSet(key, { ...this.currentPathSet(), [key]: target });
     if (!samePath(source, target) && isPathNestedEitherWay(source, target)) throw new Error("目标目录不能是当前目录的上级或子目录，请选择彼此独立的目录。");

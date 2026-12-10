@@ -198,8 +198,16 @@ async function addAdapterConfigTargets(
 }
 
 async function main(): Promise<void> {
-  const dryRun = process.argv.includes("--dry-run");
-  const full = process.argv.includes("--full");
+  const args = process.argv.slice(2).filter((arg) => arg !== "--");
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log("bun run dev:reset [--full] [--dry-run]");
+    return;
+  }
+  if (args.some((arg) => !["--full", "--dry-run"].includes(arg))) {
+    throw new Error(`未知重置参数：${args.join(" ")}；未修改任何数据。`);
+  }
+  const dryRun = args.includes("--dry-run");
+  const full = args.includes("--full");
   const installRoot = resolve(process.cwd());
   const installScope = createInstallScope(installRoot);
   const userDataRoot = join(appDataRoot(), "MaiBotOneKeyDesktop", installScope);
@@ -246,18 +254,8 @@ async function main(): Promise<void> {
   await addAdapterConfigTargets(targets, maibotRoot, "qq_official_adapter", "QQ 官方适配器");
   await addAdapterConfigTargets(targets, maibotRoot, "snowluma-adapter", "SnowLuma 适配器");
 
-  if (platform() === "darwin") {
-    const qqContainer = process.env.NAPCAT_QQ_CONTAINER?.trim()
-      ? resolve(process.env.NAPCAT_QQ_CONTAINER.trim())
-      : join(homedir(), "Library", "Containers", "com.tencent.qq", "Data");
-    addTarget(
-      targets,
-      qqContainer,
-      join("Documents", "napcat", "config"),
-      "NapCat QQ runtime config",
-    );
-  }
-
+  // The macOS port does not own QQ's application container. Developer resets
+  // must never clear its configuration, including a caller-provided container.
   const uniqueTargets = [...new Map(targets.map((target) => [resolve(target.path), target])).values()];
   console.log(`[reset-dev-state] ${full ? "Full reset" : "State reset"} targets:`);
   for (const target of uniqueTargets) {

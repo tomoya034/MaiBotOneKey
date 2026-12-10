@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { componentDefaults, InstanceRegistry, readInstallerInstanceRoot } from "../../src/main/services/instance-registry";
@@ -7,9 +7,11 @@ import { ResourceLocationManager } from "../../src/main/services/resource-locati
 import type { RuntimePaths } from "../../src/shared/contracts";
 
 const roots: string[] = [];
-afterEach(() => { for (const root of roots.splice(0)) { if (!resolve(root).startsWith(join(resolve(tmpdir()), "maibot-instances-test-"))) throw new Error("Unexpected cleanup path"); rmSync(root, { recursive: true, force: true }); } });
+afterEach(() => { for (const root of roots.splice(0)) { if (!resolve(root).startsWith(join(realpathSync(tmpdir()), "maibot-instances-test-"))) throw new Error("Unexpected cleanup path"); rmSync(root, { recursive: true, force: true }); } });
 function fixture() {
-  const root = mkdtempSync(join(tmpdir(), "maibot-instances-test-")); roots.push(root);
+  // macOS exposes /var and /tmp aliases; production registry paths are
+  // canonical. Keep fixture expectations and its cleanup guard canonical too.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "maibot-instances-test-"))); roots.push(root);
   const legacy = join(root, "appdata", "abcdef123456"), registry = new InstanceRegistry(join(root, "appdata", "launcher"));
   return { root, legacy, registry };
 }
@@ -83,6 +85,43 @@ test("existing instances are attached without moving or deleting files; removal 
   registry.remove(item.id);
   expect(readFileSync(join(paths.maibot, "bot.py"), "utf8")).toBe("preserve me");
   expect(() => registry.remove(registry.read().activeId)).toThrow("先切换");
+});
+test.skipIf(process.platform !== "darwin")("both existing-directory entries recognize a paired Mac Host workspace", async () => {
+  const { root, legacy, registry } = fixture();
+  const initial = registry.initialize(legacy, legacy);
+  const current = initial.instances[0];
+  const paths = componentDefaults(join(root, "existing-host"));
+  const workspace = { schema: 1, kind: "host-bots-v1", hostApi: 1, sdkVersion: "2.23.0", dataSchema: 63,
+    bots: [{ id: "34012a5991b24016bbde1553cdc45215", directory: "bots/34012a5991b24016bbde1553cdc45215", desiredState: "stopped" }] };
+  store(paths.maibot, ".onekey-deployment.json", { schema: 1, mode: "pypi", installedAt: 1, sourceUrl: "https://pypi.org/simple",
+    generation: "portable-149", packageVersion: "1.4.9", dashboardVersion: "1.10.9", managerApi: 2, workspace });
+  const host = join(paths.maibot, "host");
+  const pair = { schema: 1, generation: "portable-149", coreVersion: "1.4.9", dashboardVersion: "1.10.9", managerApi: 2, workspace };
+  store(host, ".onekey-runtime.json", pair);
+  store(host, "webui.json", {});
+  writeFileSync(join(host, "config.toml"), "[webui]\n");
+  writeFileSync(join(host, "registry.sqlite3"), "SQLite format 3\0");
+  const request = { name: "Existing Host", mode: "existing" as const, paths };
+  const manager = new ResourceLocationManager({
+    installRoot: join(root, "App"), bundledModulesRoot: join(root, "App", "modules"), userDataRoot: current.settingsRoot,
+    defaultResourceRoot: current.resourceRoot, maibotRoot: current.paths.maibot, napcatRoot: current.paths.napcat,
+    snowlumaRoot: current.paths.snowluma, instanceRegistryRoot: registry.root, activeInstanceId: current.id,
+    defaultMaibotRoot: current.paths.maibot, defaultNapcatRoot: current.paths.napcat, defaultSnowlumaRoot: current.paths.snowluma,
+  } as RuntimePaths, false);
+
+  const plan = await manager.inspectPath("maibot", paths.maibot, "existing");
+  expect(plan.targetPath).toBe(paths.maibot);
+  const attached = registry.create(request, []);
+  expect(attached.activeId).toBe(current.id);
+  const item = attached.instances.find(instance => instance.name === request.name)!;
+  expect(item).toMatchObject({ attached: true, paths: { maibot: paths.maibot } });
+  expect(registry.remove(item.id).instances).toHaveLength(1);
+  expect(readFileSync(join(host, "registry.sqlite3"), "utf8")).toBe("SQLite format 3\0");
+
+  store(host, ".onekey-runtime.json", { ...pair, generation: "unpaired" });
+  await expect(manager.inspectPath("maibot", paths.maibot, "existing")).rejects.toThrow("配对");
+  expect(() => registry.create(request, [])).toThrow("配对");
+  expect(registry.read().instances).toEqual(initial.instances);
 });
 test("removed legacy profiles are not automatically reimported", () => {
   const { root, legacy, registry } = fixture(); store(legacy, "service-commands.json", {});

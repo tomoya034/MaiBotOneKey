@@ -2,7 +2,7 @@ import { getDesktopSnapshot } from "@/lib/desktop-api";
 import { Loader2, ShieldCheck } from "lucide-react";
 import { useCallback, useState } from "react";
 import { flushSync } from "react-dom";
-import { transitionStartupScene } from "@/lib/startup-transition";
+import { prepareStartupScene } from "@/lib/startup-transition";
 import "@/styles/startup-transition.css";
 import type { DesktopSnapshot } from "@shared/contracts";
 import { Button } from "@/components/ui/button";
@@ -26,11 +26,12 @@ export function StartupAgreementPage({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const documents = agreement.documents;
-
-  const refreshSnapshot = useCallback(async () => {
-    const nextSnapshot = await getDesktopSnapshot();
-    flushSync(() => onSnapshot(nextSnapshot));
-  }, [onSnapshot]);
+  const cancelCandidate = async () => {
+    setBusy(true); setError(null);
+    try { await window.maibotDesktop?.modules.cancelMaiBotUpdate(); onSnapshot(await getDesktopSnapshot()); }
+    catch (nextError) { setError(messageFromError(nextError)); }
+    finally { setBusy(false); }
+  };
 
   const dismissNotice = useCallback(async () => {
     if (busy) {
@@ -40,16 +41,16 @@ export function StartupAgreementPage({
     setBusy(true);
     setError(null);
     try {
-      await transitionStartupScene(async () => {
-        await window.maibotDesktop?.agreements.dismiss();
-        await refreshSnapshot();
-      });
+      await prepareStartupScene(async () => {
+        await window.maibotDesktop?.agreements.dismiss(agreement.candidateNoticeDigest);
+        return getDesktopSnapshot();
+      }, (nextSnapshot) => flushSync(() => onSnapshot(nextSnapshot)), !agreement.candidateSource);
     } catch (nextError) {
       setError(messageFromError(nextError));
     } finally {
       setBusy(false);
     }
-  }, [busy, refreshSnapshot]);
+  }, [busy, onSnapshot, agreement.candidateNoticeDigest, agreement.candidateSource]);
 
   if (agreement.isDismissed) {
     return null;
@@ -59,6 +60,12 @@ export function StartupAgreementPage({
     <main className="flex min-h-0 flex-1 flex-col overflow-hidden px-5 pt-6 pb-10 sm:px-8 sm:pb-12" aria-labelledby="startup-agreement-title">
       <div className="mx-auto flex min-h-0 w-full max-w-4xl flex-1 flex-col gap-4">
         <h1 id="startup-agreement-title" className="startup-agreement-title shrink-0 text-xl font-semibold">使用须知与隐私说明</h1>
+        {agreement.candidateSource ? <div className="shrink-0 break-all text-xs text-muted-foreground" role="status">
+          <p>本次安装／更新已暂停，等待你阅读并同意以下官方原文。取消会保留原有资料。</p>
+          <p>官方来源： https://pypi.org/project/maibot/{agreement.candidateSource.version}/</p>
+          <p>套件 SHA-256：{agreement.candidateSource.coreSha256}</p>
+          <p>本次内容摘要：{agreement.candidateNoticeDigest}</p>
+        </div> : null}
           <ScrollArea
             aria-label="须知正文"
             role="region"
@@ -92,8 +99,9 @@ export function StartupAgreementPage({
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 pt-2">
           <Button className="startup-agreement-continue" disabled={busy} onClick={dismissNotice} size="sm">
             {busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />}
-            继续
+            {agreement.candidateSource ? "已阅读并同意本次内容，继续" : "继续"}
           </Button>
+          {agreement.candidateSource ? <Button disabled={busy} onClick={() => void cancelCandidate()} size="sm" variant="outline">取消本次安装／更新</Button> : null}
         </div>
       </div>
     </main>

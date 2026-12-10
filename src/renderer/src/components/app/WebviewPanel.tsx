@@ -5,7 +5,7 @@ import {
   Plus,
   RotateCw,
 } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,9 +13,20 @@ import { cn } from "@/lib/utils";
 import { useShortcut } from "@/lib/use-shortcut";
 import { parseMaiBotTheme, READ_MAIBOT_THEME_SCRIPT, rememberMaiBotTheme } from "@/lib/maibot-theme";
 import { READ_MAIBOT_CONTENT_SCRIPT, waitForWebviewContent } from "@/lib/webview-readiness";
-import { isMessagePlatformRequest } from "@/lib/webui-host-message";
+import { isMessagePlatformRequest, parseWebuiLayoutMessage, type WebuiLayout } from "@/lib/webui-host-message";
+
+/** Official OneKey page controls; routes change without remounting the WebUI. */
+export interface WebviewControls {
+  refresh: () => void;
+  openExternal: () => void;
+  navigate: (path: string) => void;
+  setSidebarCollapsed: (collapsed: boolean) => void;
+  readSelectedMaiBotInstance: () => Promise<string | null | undefined>;
+  currentUrl: string;
+}
 
 interface WebviewPanelProps {
+  hostTransfersCoordinated?: boolean;
   guestCss?: string;
   onLoadStateChange?: (state: LoadState) => void;
   animateLoad?: boolean;
@@ -36,6 +47,9 @@ interface WebviewPanelProps {
   navigationTargetUrl?: string;
   onWebuiIdentity?: (identity: { userId?: string; userName?: string }) => void;
   onMessagePlatformRequest?: () => void;
+  onWebuiLayout?: (layout: WebuiLayout) => void;
+  onMaiBotInstanceSelection?: (botId: string | null) => void;
+  controlsRef?: MutableRefObject<WebviewControls | null>;
 }
 
 type LoadState = "loading" | "ready" | "error";
@@ -46,6 +60,7 @@ type WebviewElement = HTMLElement & {
   loadURL?: (url: string) => Promise<void> | void;
   setZoomFactor?: (factor: number) => void;
   insertCSS?: (css: string) => Promise<string>;
+  send?: (channel: string, ...args: unknown[]) => void;
 };
 
 type DidFailLoadEvent = Event & {
@@ -89,6 +104,7 @@ function withCacheBust(value: string, token: number): string {
 }
 
 export function WebviewPanel({
+  hostTransfersCoordinated = false,
   guestCss,
   onLoadStateChange,
   animateLoad = true,
@@ -106,6 +122,9 @@ export function WebviewPanel({
   navigationTargetUrl,
   onWebuiIdentity,
   onMessagePlatformRequest,
+  onWebuiLayout,
+  onMaiBotInstanceSelection,
+  controlsRef,
 }: WebviewPanelProps): React.JSX.Element {
   const webviewRef = useRef<WebviewElement | null>(null);
   const domReadyRef = useRef(false);
@@ -121,11 +140,47 @@ export function WebviewPanel({
     setLoadStateValue(state);
   }, []);
   const [currentUrl, setCurrentUrl] = useState(url);
+  const [entryUrl, setEntryUrl] = useState(url);
+  const setupEntryUrlRef = useRef<string | null>(null);
   const [reloadKey, setReloadKey] = useState(() => Date.now());
   const [zoomPercent, setZoomPercent] = useState(100);
   const zoomPercentRef = useRef(zoomPercent);
   zoomPercentRef.current = zoomPercent;
-  const webviewUrl = withCacheBust(url, reloadKey);
+  const webviewUrl = withCacheBust(entryUrl, reloadKey);
+
+  useLayoutEffect(() => {
+    // A paired restore can return to a Dashboard without the layout bridge.
+    // Never retain the previous guest's collapsed width or tutorial lock.
+    onWebuiLayout?.({ sidebarWidth: 0, collapsed: false, homeLocked: false });
+    return () => onWebuiLayout?.({ sidebarWidth: 0, collapsed: false, homeLocked: false });
+  }, [onWebuiLayout]);
+
+  useLayoutEffect(() => {
+    if (readMaiBotAppearance) {
+      const current = URL.parse(currentUrl);
+      const entry = URL.parse(entryUrl);
+      const next = URL.parse(url);
+      if (current?.pathname === "/setup" && current.origin === entry?.origin) {
+        setupEntryUrlRef.current = entryUrl;
+      }
+      if (url === entryUrl) return;
+      // A password saved by the wizard updates the service URL. Keep the live
+      // wizard and apply the new entry if the guest later needs to sign in.
+      if (
+        setupEntryUrlRef.current === entryUrl &&
+        entry && current?.origin === entry.origin && current.pathname !== "/auth" &&
+        entry.origin === next?.origin &&
+        next?.pathname === "/auth" &&
+        next.searchParams.has("token") &&
+        (entry.searchParams.get("redirect") ?? `${entry.pathname}${entry.search}${entry.hash}`) ===
+          next.searchParams.get("redirect")
+      ) {
+        return;
+      }
+    }
+    setupEntryUrlRef.current = null;
+    setEntryUrl(url);
+  }, [currentUrl, entryUrl, readMaiBotAppearance, url]);
 
   const applyZoom = useCallback(() => {
     if (!showZoomControls || !domReadyRef.current) return;
@@ -183,16 +238,17 @@ export function WebviewPanel({
 
   const syncCurrentUrl = useCallback((eventUrl?: string) => {
     const liveUrl = readLiveWebviewUrl();
-    const nextUrl = isDisplayableUrl(liveUrl) ? liveUrl : isDisplayableUrl(eventUrl) ? eventUrl : url;
+    const nextUrl = isDisplayableUrl(liveUrl) ? liveUrl : isDisplayableUrl(eventUrl) ? eventUrl : entryUrl;
     setCurrentUrl((current) => (current === nextUrl ? current : nextUrl));
-  }, [readLiveWebviewUrl, url]);
+  }, [readLiveWebviewUrl, entryUrl]);
 
   const remountWebview = useCallback(() => {
     documentVersionRef.current += 1;
     domReadyRef.current = false;
     setLoadState("loading");
+    setEntryUrl(url);
     setReloadKey((current) => Math.max(Date.now(), current + 1));
-  }, [setLoadState]);
+  }, [setLoadState, url]);
 
   const clearWebviewCache = useCallback(async () => {
     await window.maibotDesktop?.clearWebviewCache?.();
@@ -215,6 +271,48 @@ export function WebviewPanel({
     externalOpen(currentUrl);
   }, [currentUrl]);
 
+  const readSelectedMaiBotInstance = useCallback(async (): Promise<string | null | undefined> => {
+    const webview = webviewRef.current;
+    const target = URL.parse(url);
+    if (!domReadyRef.current || !webview?.executeJavaScript || !target ||
+      !["http:", "https:"].includes(target.protocol) ||
+      !["127.0.0.1", "localhost", "[::1]"].includes(target.hostname)) return undefined;
+    const origin = JSON.stringify(target.origin);
+    try {
+      const selected = await webview.executeJavaScript(`(() => {
+        if (location.origin !== ${origin}) return;
+        const pinned = sessionStorage.getItem("maibot-selected-bot:" + location.origin);
+        return pinned === null ? undefined : pinned || null;
+      })()`);
+      return selected === null || (typeof selected === "string" && /^[0-9a-f]{32}$/u.test(selected)) ? selected : undefined;
+    } catch {
+      return undefined;
+    }
+  }, [url]);
+
+  useEffect(() => {
+    if (!controlsRef) return;
+    const navigate = (path: string) => {
+      const webview = webviewRef.current;
+      if (!webview?.executeJavaScript || !domReadyRef.current) return;
+      // Match the official WebUI router; never discard a document for Home.
+      void webview.executeJavaScript(`(() => {
+        const path = ${JSON.stringify(path)};
+        if (location.pathname + location.search === path) return;
+        const state = history.state || {};
+        const key = Math.random().toString(36).slice(2, 10);
+        history.pushState({ ...state, key, __TSR_key: key, __TSR_index: (state.__TSR_index || 0) + 1 }, "", path);
+      })()`).catch(() => undefined);
+    };
+    const setSidebarCollapsed = (collapsed: boolean) => {
+      if (!domReadyRef.current) return;
+      try { webviewRef.current?.send?.("maibot:sidebar", { collapsed }); }
+      catch { /* A navigation may temporarily detach the guest. */ }
+    };
+    controlsRef.current = { refresh: () => void refresh(), openExternal, navigate, setSidebarCollapsed, currentUrl, readSelectedMaiBotInstance };
+    return () => { controlsRef.current = null; };
+  }, [controlsRef, currentUrl, openExternal, readSelectedMaiBotInstance, refresh]);
+
   useShortcut("Mod+R", refresh, { enabled: active });
   useShortcut("Mod+Shift+O", openExternal, { enabled: active });
 
@@ -235,8 +333,8 @@ export function WebviewPanel({
     domReadyRef.current = false;
     navigationTargetAttemptedRef.current = false;
     setLoadState("loading");
-    setCurrentUrl(url);
-  }, [navigationTargetUrl, url, reloadKey, setLoadState]);
+    setCurrentUrl(entryUrl);
+  }, [navigationTargetUrl, entryUrl, reloadKey, setLoadState]);
 
   useEffect(() => { retryCountRef.current = 0; }, [url, navigationTargetUrl]);
 
@@ -344,6 +442,7 @@ export function WebviewPanel({
         return;
       }
       if (event.type === "did-start-navigation" && !navigationEvent.isInPlace) {
+        onWebuiLayout?.({ sidebarWidth: 0, collapsed: false, homeLocked: false });
         documentVersionRef.current += 1;
         domReadyRef.current = false;
         setLoadState("loading");
@@ -358,10 +457,14 @@ export function WebviewPanel({
     };
 
     const handleHostMessage = (event: Event): void => {
-      const message = event as Event & { channel: string };
-      if (isMessagePlatformRequest(message.channel, readLiveWebviewUrl(), url)) {
+      const message = event as Event & { channel: string; args?: unknown[] };
+      const sourceUrl = readLiveWebviewUrl();
+      if (isMessagePlatformRequest(message.channel, sourceUrl, url)) {
         onMessagePlatformRequest?.();
+        return;
       }
+      const layout = parseWebuiLayoutMessage(message.channel, message.args, sourceUrl, url);
+      if (layout) onWebuiLayout?.(layout);
     };
 
     webview.addEventListener("ipc-message", handleHostMessage);
@@ -386,7 +489,7 @@ export function WebviewPanel({
       webview.removeEventListener("dom-ready", handleReady);
       webview.removeEventListener("did-fail-load", handleFail);
     };
-  }, [applyZoom, guestCss, handleLoadUrlFailure, navigationTargetUrl, onWebuiIdentity, onMessagePlatformRequest, readLiveWebviewUrl, readMaiBotAppearance, reloadKey, syncCurrentUrl, url, setLoadState]);
+  }, [applyZoom, guestCss, handleLoadUrlFailure, navigationTargetUrl, onWebuiIdentity, onMessagePlatformRequest, onWebuiLayout, readLiveWebviewUrl, readMaiBotAppearance, reloadKey, syncCurrentUrl, url, setLoadState]);
 
   useEffect(() => {
     if (loadState !== "loading") return;
@@ -416,16 +519,25 @@ export function WebviewPanel({
   }, [loadState, reloadKey, remountWebview]);
 
   useEffect(() => {
-    if (!readMaiBotAppearance) return;
+    if (!readMaiBotAppearance && !onMaiBotInstanceSelection) return;
     let disposed = false;
     let reading = false;
+    let previousSelection: string | null | undefined;
     const sync = async (): Promise<void> => {
       const webview = webviewRef.current;
       if (disposed || reading || !domReadyRef.current || loadStateRef.current !== "ready" || !webview?.executeJavaScript) return;
       reading = true;
       try {
-        const theme = parseMaiBotTheme(await webview.executeJavaScript(READ_MAIBOT_THEME_SCRIPT));
-        if (!disposed && theme) rememberMaiBotTheme(theme);
+        const [theme, selected] = await Promise.all([
+          readMaiBotAppearance ? webview.executeJavaScript(READ_MAIBOT_THEME_SCRIPT).then(parseMaiBotTheme) : undefined,
+          onMaiBotInstanceSelection ? readSelectedMaiBotInstance() : undefined,
+        ]);
+        if (disposed) return;
+        if (theme) rememberMaiBotTheme(theme);
+        if (selected !== undefined && selected !== previousSelection) {
+          previousSelection = selected;
+          onMaiBotInstanceSelection?.(selected);
+        }
       } catch {
         // Navigation and a stopped WebUI can temporarily interrupt reading.
       } finally {
@@ -435,7 +547,7 @@ export function WebviewPanel({
     void sync();
     const timer = window.setInterval(() => void sync(), 1000);
     return () => { disposed = true; window.clearInterval(timer); };
-  }, [readMaiBotAppearance, reloadKey, url]);
+  }, [onMaiBotInstanceSelection, readMaiBotAppearance, readSelectedMaiBotInstance, reloadKey, url]);
 
   const showWebview = loadState === "ready";
   const toolbar = (
@@ -516,6 +628,13 @@ export function WebviewPanel({
         </div>
       </div>
 
+      {window.maibotDesktop?.platform === "darwin" && title === "MaiBot WebUI" && /\/data-transfer\/?(?:[?#]|$)/u.test(currentUrl) ? (
+        <div className="shrink-0 border-b border-border bg-card px-3 py-2 text-xs" role="status">
+          {hostTransfersCoordinated
+            ? "导入会替换所选内容，请先保留完整备份。仅支持已验证的同版本 ZIP；不相容的数据包会显示阻挡原因。"
+            : "目前环境尚未验证线上 ZIP 操作，嵌入视窗仍阻挡匯入／匯出。请保留来源并使用 OneKey 完整备份；外部浏览器不受此保护。"}
+        </div>
+      ) : null}
       <div className="relative min-h-0 flex-1">
         <webview
           // React drops unknown boolean attributes; Electron needs this attribute present.

@@ -1,6 +1,15 @@
 let activeTransition: ViewTransition | null = null;
 
-/** Capture before confirmation so IPC snapshot events join the same scene change. */
+/** Prepare outside the captured scene: slow IPC must never freeze the old page. */
+export async function prepareStartupScene<T>(prepare: () => Promise<T>, commit: (value: T) => void, animate = true): Promise<void> {
+  const value = await prepare();
+  // An in-place candidate dialog can unmount while its installer emits progress.
+  // Do not capture the whole running application as a startup transition.
+  if (!animate) { commit(value); return; }
+  await transitionStartupScene(async () => { commit(value); });
+}
+
+/** Animate a ready state change; keep asynchronous preparation outside this callback. */
 export async function transitionStartupScene(update: () => Promise<void>): Promise<void> {
   if (!document.startViewTransition || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
     await update();

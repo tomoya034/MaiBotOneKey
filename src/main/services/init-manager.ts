@@ -1,18 +1,25 @@
 import { resolveGitPath } from "./git-runtime";
-import { ProtocolComponentManager } from "./protocol-component-manager";
+import { pythonCandidates } from "../platform/python-paths";
+import { componentPolicy, requireLocalProtocol } from "./component-policy";
 import { readMaiBotSetupStatus } from "./maibot-setup-client";
 import { runProcess, runWithoutAsar, samePath, sameOrInsidePath } from "./runtime-file-utils";
 import { ProtocolBackendManager } from "./protocol-backend-manager";
 import { MaiBotAdapterClient } from "./maibot-adapter-client";
+import { MaiBotHostClient } from "./maibot-host-client";
+import { readMacHostEndpoint, workspaceDeployment } from "./macos-runtime-layout";
+import { macSingleBotLayoutProblem } from "./macos-data-layout";
 import type { MaiBotDeploymentManager } from "./maibot-deployment-manager";
 import { isMaiBotPackageMode, readMaiBotDeployment } from "./maibot-deployment-state";
+import { activeCoreNoticeReview, coreNoticeReviewed } from "./core-notice-review";
+import { writeUpdateJson } from "./update-json";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { copyFile, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, cp, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { createReadStream, createWriteStream, existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { createGunzip, createGzip } from "node:zlib";
+import { finished } from "node:stream/promises";
 import { parse as parseToml } from "smol-toml";
 import { QQ_OFFICIAL_ADAPTER_DIRECTORY, QQ_OFFICIAL_ADAPTER_PLUGIN_ID } from "../../shared/qq-official-adapter";
 import type {
@@ -34,14 +41,11 @@ import type {
   MaiBotStorageCleanupResult,
   MaiBotStorageCleanupTarget,
   MaiBotStorageStats,
-  QqComponentUpgradeResult,
-  QqComponentUpgradeId,
   QqBackend,
   QqProtocol,
   QqProtocolOptions,
   RuntimePaths,
   ServiceId,
-  SnowLumaResetResult,
   StartupAgreementDismissResult,
   StartupAgreementState,
 } from "../../shared/contracts";
@@ -230,7 +234,7 @@ function writeTarOctal(buffer: Buffer, offset: number, length: number, value: nu
 function readTarString(buffer: Buffer, offset: number, length: number): string {
   const end = buffer.indexOf(0, offset);
   const actualEnd = end >= offset && end < offset + length ? end : offset + length;
-  return buffer.toString("utf8", offset, actualEnd).trim();
+  return buffer.toString("utf8", offset, actualEnd);
 }
 
 function readTarOctal(buffer: Buffer, offset: number, length: number): number {
@@ -252,20 +256,20 @@ function makePaxRecord(key: string, value: string): string {
 }
 
 function parsePaxRecords(content: Buffer): Record<string, string> {
-  const text = content.toString("utf8");
   const records: Record<string, string> = {};
   let offset = 0;
-  while (offset < text.length) {
-    const spaceIndex = text.indexOf(" ", offset);
-    if (spaceIndex < 0) break;
-    const length = Number.parseInt(text.slice(offset, spaceIndex), 10);
-    if (!Number.isFinite(length) || length <= 0) break;
-    const record = text.slice(spaceIndex + 1, offset + length).replace(/\n$/u, "");
+  while (offset < content.length) {
+    // POSIX PAX lengths count UTF-8 bytes, not JavaScript characters.
+    const spaceIndex = content.indexOf(32, offset);
+    const digits = content.toString("ascii", offset, spaceIndex < 0 ? offset : spaceIndex);
+    const length = Number(digits), end = offset + length;
+    if (!/^[1-9][0-9]*$/u.test(digits) || !Number.isSafeInteger(length) || end > content.length || end <= spaceIndex + 1 || content[end - 1] !== 10) throw new Error("备份包 PAX 记录无效");
+    const record = new TextDecoder("utf-8", { fatal: true }).decode(content.subarray(spaceIndex + 1, end - 1));
     const equalsIndex = record.indexOf("=");
-    if (equalsIndex > 0) {
-      records[record.slice(0, equalsIndex)] = record.slice(equalsIndex + 1);
-    }
-    offset += length;
+    const key = record.slice(0, equalsIndex);
+    if (equalsIndex <= 0 || Object.hasOwn(records, key) || ["size", "linkpath"].includes(key) || key.startsWith("GNU.sparse")) throw new Error("备份包 PAX 字段不受支持或重复");
+    records[key] = record.slice(equalsIndex + 1);
+    offset = end;
   }
   return records;
 }
@@ -320,8 +324,9 @@ function assertSafeArchivePath(root: string, archivePath: string): string {
   const parts = normalized.split("/");
   if (
     !normalized ||
-    normalized.startsWith("/") ||
-    parts.some((part) => part === "." || part === "..") ||
+    /^[\\/]/u.test(archivePath) ||
+    /[\u0000-\u001f\u007f:]/u.test(archivePath) ||
+    parts.some((part) => part === "." || part === ".." || /[. ]$/u.test(part) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(part)) ||
     !isAllowedBackupArchivePath(normalized)
   ) {
     throw new Error(`备份包包含不允许的路径: ${archivePath}`);
@@ -331,6 +336,19 @@ function assertSafeArchivePath(root: string, archivePath: string): string {
     throw new Error(`备份包路径越界: ${archivePath}`);
   }
   return target;
+}
+
+/** Resolve an output's existing parents without following/replacing the file itself. */
+async function canonicalFuturePath(path: string): Promise<string> {
+  const suffix = [basename(path)];
+  let parent = dirname(resolve(path));
+  while (!existsSync(parent)) {
+    suffix.unshift(basename(parent));
+    const next = dirname(parent);
+    if (next === parent) break;
+    parent = next;
+  }
+  return join(await realpath(parent), ...suffix);
 }
 
 async function waitForStreamFinish(stream: NodeJS.EventEmitter, signal?: AbortSignal): Promise<void> {
@@ -395,7 +413,7 @@ class TarGzipWriter {
   private streamError: Error | null = null;
 
   constructor(targetPath: string, private readonly signal?: AbortSignal) {
-    this.output = createWriteStream(targetPath);
+    this.output = createWriteStream(targetPath, { flags: "wx", mode: 0o600 });
     this.output.on("error", (error) => {
       this.streamError = normalizeMaiBotBackupIoError(error);
       this.gzip.destroy(this.streamError);
@@ -488,6 +506,8 @@ async function extractTarGzipArchive(
   signal?: AbortSignal,
 ): Promise<void> {
   assertMaiBotBackupNotAborted(signal);
+  const disk = await statfs(targetRoot);
+  const unpackLimit = Math.max(0, Math.min(32 * 1024 ** 3, disk.bavail * disk.bsize - 256 * 1024 ** 2));
   const source = createReadStream(archivePath);
   if (onCompressedRead) {
     source.on("data", (chunk: Buffer | string) => {
@@ -495,14 +515,19 @@ async function extractTarGzipArchive(
     });
   }
   const input = source.pipe(createGunzip());
-  signal?.addEventListener("abort", () => {
+  source.on("error", error => input.destroy(error));
+  const abort = (): void => {
     const error = createMaiBotBackupAbortError();
     source.destroy(error);
     input.destroy(error);
-  }, { once: true });
+  };
+  signal?.addEventListener("abort", abort, { once: true });
   const iterator = input[Symbol.asyncIterator]();
   let pending = Buffer.alloc(0);
   let pendingPax: Record<string, string> | null = null;
+  let unpackedBytes = 0, entryCount = 0;
+  const names = new Map<string, { spelling: string; directory: boolean }>();
+  const entries = new Set<string>();
 
   const readExactly = async (size: number): Promise<Buffer> => {
     assertMaiBotBackupNotAborted(signal);
@@ -540,10 +565,13 @@ async function extractTarGzipArchive(
   const writeFileContent = async (targetPath: string, size: number): Promise<void> => {
     assertMaiBotBackupNotAborted(signal);
     await mkdir(dirname(targetPath), { recursive: true });
-    const output = createWriteStream(targetPath);
-    signal?.addEventListener("abort", () => {
-      output.destroy(createMaiBotBackupAbortError());
-    }, { once: true });
+    const output = createWriteStream(targetPath, { flags: "wx", mode: 0o600 });
+    const complete = finished(output, { cleanup: true });
+    // Keep an error listener attached for the whole file, including the interval
+    // between write callbacks. Await the same completion after end/destroy.
+    void complete.catch(() => undefined);
+    const abortOutput = (): void => { output.destroy(createMaiBotBackupAbortError()); };
+    signal?.addEventListener("abort", abortOutput, { once: true });
     let remaining = size;
     try {
       while (remaining > 0) {
@@ -560,27 +588,40 @@ async function extractTarGzipArchive(
         remaining -= chunk.length;
         await writeStreamChunk(output, chunk, signal);
       }
-    } finally {
-      const finishPromise = waitForStreamFinish(output, signal);
       output.end();
-      await finishPromise;
+      await complete;
+    } catch (error) {
+      output.destroy();
+      await complete.catch(() => undefined);
+      throw error;
+    } finally {
+      signal?.removeEventListener("abort", abortOutput);
     }
   };
 
+  try {
   while (true) {
     assertMaiBotBackupNotAborted(signal);
     const header = await readExactly(TAR_BLOCK_SIZE);
     if (header.every((byte) => byte === 0)) {
       break;
     }
+    const expectedChecksum = readTarOctal(header, 148, 8);
+    const checksum = header.reduce((sum, byte, index) => sum + (index >= 148 && index < 156 ? 32 : byte), 0);
+    if (checksum !== expectedChecksum) throw new Error("备份包 TAR 校验和无效");
 
     const rawName = readTarString(header, 0, 100);
     const prefix = readTarString(header, 345, 155);
     const size = readTarOctal(header, 124, 12);
     const type = readTarString(header, 156, 1) || "0";
     const headerPath = prefix ? `${prefix}/${rawName}` : rawName;
+    if (!Number.isSafeInteger(size) || size < 0) throw new Error("备份包文件大小无效");
+    unpackedBytes += size;
+    if (++entryCount > 100_000 || unpackedBytes > unpackLimit) throw new Error("备份包超过安全解包上限（最多32GiB／100000项，且保留磁盘空间）；未替换原资料");
 
     if (type === "x") {
+      if (pendingPax) throw new Error("备份包包含重复 PAX 扩展头");
+      if (size > 1_048_576) throw new Error("备份包 PAX 扩展头过大");
       const content = await readExactly(size);
       pendingPax = parsePaxRecords(content);
       await discard(tarPaddingSize(size));
@@ -590,9 +631,18 @@ async function extractTarGzipArchive(
     const archiveEntryPath = pendingPax?.path ?? headerPath;
     pendingPax = null;
     const targetPath = assertSafeArchivePath(targetRoot, archiveEntryPath);
+    const parts = normalizeArchivePath(archiveEntryPath).split("/");
+    for (let index = 0; index < parts.length; index++) {
+      const spelling = parts.slice(0, index + 1).join("/"), key = spelling.normalize("NFC").toLowerCase();
+      const leaf = index === parts.length - 1, directory = !leaf || type === "5", previous = names.get(key);
+      if (previous && (previous.spelling !== spelling || previous.directory !== directory || (leaf && entries.has(key)))) throw new Error("备份包包含重复或大小写／Unicode冲突路径，未替换原资料");
+      names.set(key, { spelling, directory });
+      if (leaf) entries.add(key);
+    }
 
     if (type === "5") {
-      await mkdir(targetPath, { recursive: true });
+      if (size !== 0) throw new Error("备份包目录含有不支持的内容");
+      await mkdir(targetPath, { recursive: true, mode: 0o700 });
       continue;
     }
 
@@ -602,7 +652,12 @@ async function extractTarGzipArchive(
       continue;
     }
 
-    await discard(size + tarPaddingSize(size));
+    throw new Error(`备份包包含不支持的项目类型: ${type}`);
+  }
+  } finally {
+    signal?.removeEventListener("abort", abort);
+    source.destroy();
+    input.destroy();
   }
 }
 
@@ -796,7 +851,7 @@ export class InitManager {
   setDeploymentManager(manager: MaiBotDeploymentManager): void { this.deploymentManager = manager; }
   cancelMaiBotInstall(): boolean { return this.deploymentManager?.cancel() ?? false; }
   async ensureMaiBotPackage(onOutput?: (line: string) => void, onProgress?: (progress: MaiBotModuleUpdateProgress) => void): Promise<void> {
-    if (this.deploymentManager?.isPackageMode()) {
+    if (this.deploymentManager?.isPackageMode() && !componentPolicy(this.platform).coreOnly) {
       await this.ensureBundledMaiBotPluginSubtree(SNOWLUMA_ADAPTER_DIR, ["plugin.py"], SNOWLUMA_ADAPTER_PLUGIN_ID);
       await this.ensureBundledMaiBotPluginSubtree(QQ_OFFICIAL_ADAPTER_DIR, ["plugin.py", "settings.py", "codec.py", "_manifest.json"], QQ_OFFICIAL_ADAPTER_PLUGIN_ID);
     }
@@ -806,19 +861,22 @@ export class InitManager {
     });
   }
 
-  readonly protocolComponents: ProtocolComponentManager;
   readonly protocols: ProtocolBackendManager;
   readonly adapters: MaiBotAdapterClient;
-  constructor(private readonly paths: RuntimePaths) {
-    this.protocolComponents = new ProtocolComponentManager(paths);
-    this.protocols = new ProtocolBackendManager(paths);
+  readonly host: MaiBotHostClient;
+  constructor(private readonly paths: RuntimePaths, readonly platform: NodeJS.Platform = process.platform) {
+    this.protocols = new ProtocolBackendManager(paths, platform);
     this.adapters = new MaiBotAdapterClient(() => this.readMaiBotWebUiEndpointSync().url, async () => (await this.readMaiBotWebUiToken()).token);
+    this.host = new MaiBotHostClient(() => this.readMaiBotWebUiEndpointSync().url, async () => (await this.readMaiBotWebUiToken()).token);
   }
 
-  resetSnowLumaComponent(): Promise<SnowLumaResetResult> { return this.protocolComponents.resetSnowLumaComponent(); }
-  upgradeQqComponents(component?: QqComponentUpgradeId): Promise<QqComponentUpgradeResult> { return this.protocolComponents.upgradeQqComponents(component); }
   getQqBackendSync() { return this.protocols.getQqBackendSync(); }
   async getMaiBotSetupStatus() {
+    if (workspaceDeployment(readMaiBotDeployment(this.paths.maibotRoot))) {
+      const result = await this.host.call("/api/webui/setup/status");
+      if(typeof result.is_first_setup!=="boolean")throw new Error("宿主首次设置状态无效");
+      return result.is_first_setup ? "pending" as const : "complete" as const;
+    }
     // Read the active instance's latest token on every request, including after password changes.
     const { token } = await this.readMaiBotWebUiToken();
     return readMaiBotSetupStatus(this.readMaiBotWebUiEndpointSync().url, token);
@@ -828,6 +886,8 @@ export class InitManager {
   hasMessagePlatformConfigured() { return this.protocols.hasMessagePlatformConfigured(); }
   getMessagePlatformQqAccount(backend?: QqBackend) { return this.protocols.getMessagePlatformQqAccount(backend); }
   getQqBackendAccounts() { return this.protocols.getQqBackendAccounts(); }
+  hasInstalledNapCat() { return this.protocols.hasInstalledNapCat(); }
+  hasInstalledSnowLuma() { return this.protocols.hasInstalledSnowLuma(); }
   readSnowLumaServicePortsSync() { return this.protocols.readSnowLumaServicePortsSync(); }
   readNapcatWebsocketServer(account?: string) { return this.protocols.readNapcatWebsocketServer(account); }
   readNapcatWebsocketToken(account?: string) { return this.protocols.readNapcatWebsocketToken(account); }
@@ -836,47 +896,46 @@ export class InitManager {
   readNapCatWebUiToken() { return this.protocols.readNapCatWebUiToken(); }
   saveQqBackendAccount(backend: QqBackend, account: string) { return this.protocols.saveQqBackendAccount(backend, account); }
   async setQqBackend(backend: QqBackend): Promise<void> {
+    requireLocalProtocol(this.platform);
     await this.protocols.setQqBackend(backend, () => this.ensureServiceReady("napcat"));
   }
   async setQqProtocol(protocol: QqProtocol, options: QqProtocolOptions = {}): Promise<void> {
+    requireLocalProtocol(this.platform);
     if (protocol === "official") {
       await this.adapters.configureOfficial(options.officialCredentials);
       await this.protocols.saveQqProtocolSelection(protocol);
     } else await this.setQqBackend(protocol);
   }
   async setQqAccount(account: string, token?: string, backend: QqBackend = this.getQqBackendSync()): Promise<InitState> {
+    requireLocalProtocol(this.platform);
     await this.protocols.configureAccount(account, backend, token);
     await this.ensureServiceReady("napcat");
     return this.getState();
   }
   async syncQqConnections(): Promise<InitRepairResult> {
+    requireLocalProtocol(this.platform);
     if (this.getQqProtocolSync() === "official") throw new Error("官方 QQ 适配器不使用 OneBot 连接，无需同步。");
     await this.adapters.configureConnection(await this.protocols.connection());
     return { state: await this.getState(), changedFiles: [] };
   }
 
   async getState(options: { refreshDependencies?: boolean } = {}): Promise<InitState> {
+    const policy = componentPolicy(this.platform);
     const qqBackend = await this.readQqBackend();
     const qqAccount = this.getMessagePlatformQqAccount(qqBackend);
     const messagePlatformConfigured = Boolean(qqAccount);
     const dependencyChecks = options.refreshDependencies === false
       ? this.getCachedDependencyChecks()
       : await this.checkDependencies();
-    const napCatWebUiCheck = await this.checkNapCatWebUi();
-    const qqModuleChecks = qqBackend === "snowluma"
+    const qqModuleChecks: InitCheck[] = !policy.requiresProtocol ? [] : qqBackend === "snowluma"
       ? [
           checkDir(this.paths.snowlumaRoot, "SnowLuma 模块", "snowluma-module"),
           checkFile(join(this.paths.snowlumaRoot, "index.mjs"), "SnowLuma 启动文件", "snowluma-entry"),
         ]
-      : [
+      : this.hasInstalledNapCat() ? [
           checkDir(this.paths.napcatRoot, "NapCat 模块", "napcat-module"),
-          checkFile(
-            join(this.paths.napcatRoot, "NapCatWinBootMain.exe"),
-            "NapCat 启动文件",
-            "napcat-entry",
-          ),
-          napCatWebUiCheck,
-        ];
+          await this.checkNapCatWebUi(),
+        ] : [];
     const checks: InitCheck[] = [
       this.checkRuntimeRoot(),
       this.checkPythonRuntime(),
@@ -889,7 +948,12 @@ export class InitManager {
       ...dependencyChecks,
     ];
     const isReady = checks.every((check) => check.status !== "error");
-    return { isReady, qqAccount, qqBackend, qqProtocol: this.getQqProtocolSync(), qqOfficialConfigured: this.adapters.officialConfigured, messagePlatformConfigured, checks };
+    const protocolCheckIds = new Set(qqModuleChecks.map(check => check.id));
+    const coreReady = checks.filter(check => !protocolCheckIds.has(check.id)).every(check => check.status !== "error");
+    return { isReady, coreReady, coreOnly: policy.coreOnly,
+      optionalComponents: ["napcat", "snowluma"].map(id => ({ id: id as "napcat" | "snowluma", status: policy.protocolSupport, reason: policy.reason })),
+      qqAccount, qqBackend, qqProtocol: this.getQqProtocolSync(), qqOfficialConfigured: this.adapters.officialConfigured,
+      napCatInstalled: this.hasInstalledNapCat(), snowLumaInstalled: this.hasInstalledSnowLuma(), messagePlatformConfigured, checks };
   }
 
   async refreshDependencyChecks(): Promise<InitCheck[]> {
@@ -907,14 +971,25 @@ export class InitManager {
   }
 
   async getAgreementState(): Promise<StartupAgreementState> {
+    const review = this.platform === "darwin" && isMaiBotPackageMode(this.paths)
+      ? await activeCoreNoticeReview(this.paths) : undefined;
+    if (review) return {
+      candidateNoticeDigest: review.digest,
+      candidateSource: review.context ? { version: review.version, ...review.context } : undefined,
+      isDismissed: await coreNoticeReviewed(this.paths.userDataRoot, review.digest),
+      documents: review.documents.map((document, i) => ({ ...document, id: i === 0 ? "eula" : "privacy", title: i === 0 ? `Core ${review.version} 使用须知` : `Core ${review.version} 隐私说明`, sourcePath: join(this.paths.userDataRoot, "candidate-core-notices.json"), exists: true })),
+    };
     const documents = await Promise.all(AGREEMENT_FILES.map((agreement) => this.readAgreementDocument(agreement)));
     return { isDismissed: existsSync(this.agreementStorePath()), documents };
   }
 
-  async dismissAgreements(): Promise<StartupAgreementDismissResult> {
+  async dismissAgreements(expectedCandidateDigest?: string): Promise<StartupAgreementDismissResult> {
     const storePath = this.agreementStorePath();
+    const review = this.platform === "darwin" && isMaiBotPackageMode(this.paths)
+      ? await activeCoreNoticeReview(this.paths) : undefined;
+    if ((review || expectedCandidateDigest !== undefined) && expectedCandidateDigest !== review?.digest) throw new Error("候选须知内容或交易已变更，请重新打开并阅读当前画面；未记录阅读确认");
     await mkdir(dirname(storePath), { recursive: true });
-    await writeFile(storePath, `${JSON.stringify({ dismissedAt: Date.now() })}\n`, "utf8");
+    await writeUpdateJson(storePath, { dismissedAt: Date.now(), ...(review ? { candidateNoticeDigest: review.digest } : {}) });
     return { state: await this.getAgreementState(), changedFiles: [storePath] };
   }
 
@@ -950,6 +1025,7 @@ export class InitManager {
     onProgress?: MaiBotBackupProgressCallback,
     signal?: AbortSignal,
   ): Promise<MaiBotBackupExportResult> {
+    this.assertLegacyDataTools();
     assertMaiBotBackupNotAborted(signal);
     if (!targetPath) {
       throw new Error("未选择备份保存位置");
@@ -962,6 +1038,13 @@ export class InitManager {
     });
     const dataDir = this.getMaiBotDataDir();
     const configDir = this.getMaiBotConfigDir();
+    const destination = await canonicalFuturePath(targetPath);
+    for (const source of [dataDir, configDir, this.paths.appBundleRoot].filter((path): path is string => Boolean(path))) {
+      const canonicalSource = existsSync(source) ? await realpath(source) : await canonicalFuturePath(source);
+      if (sameOrInsidePath(canonicalSource, destination)) {
+        throw new Error("备份文件不能位于 data/config 来源目录或 App Bundle 内，请选择外部保存位置。");
+      }
+    }
     const dataStats = await readStorageStats(dataDir);
     const configStats = await readStorageStats(configDir);
     const totalBytes = dataStats.sizeBytes + configStats.sizeBytes;
@@ -989,7 +1072,9 @@ export class InitManager {
     };
 
     await mkdir(dirname(targetPath), { recursive: true });
-    const writer = new TarGzipWriter(targetPath, signal);
+    const stagingDir = await mkdtemp(join(dirname(targetPath), ".onekey-backup.partial-"));
+    const stagingPath = join(stagingDir, "archive.tar.gz");
+    const writer = new TarGzipWriter(stagingPath, signal);
     try {
       assertMaiBotBackupNotAborted(signal);
       emitMaiBotBackupProgress(onProgress, {
@@ -1036,13 +1121,18 @@ export class InitManager {
         totalFiles,
       });
       await writer.close();
+      assertMaiBotBackupNotAborted(signal);
+      const handle = await open(stagingPath, "r");
+      try { await handle.sync(); } finally { await handle.close(); }
+      assertMaiBotBackupNotAborted(signal);
+      await rename(stagingPath, targetPath);
     } catch (error) {
       await writer.destroy();
-      await rm(targetPath, { force: true });
       throw normalizeMaiBotBackupIoError(error);
+    } finally {
+      await rm(stagingDir, { recursive: true, force: true });
     }
 
-    assertMaiBotBackupNotAborted(signal);
     const archiveStat = await stat(targetPath);
     emitMaiBotBackupProgress(onProgress, {
       operation: "export",
@@ -1068,6 +1158,7 @@ export class InitManager {
     onProgress?: MaiBotBackupProgressCallback,
     signal?: AbortSignal,
   ): Promise<MaiBotBackupImportResult> {
+    this.assertLegacyDataTools();
     assertMaiBotBackupNotAborted(signal);
     if (samePath(this.paths.maibotRoot, join(this.paths.bundledModulesRoot, "MaiBot"))) {
       throw new Error("当前指向内置模板目录，拒绝导入迁移包；请在打包后的环境执行。");
@@ -1085,7 +1176,7 @@ export class InitManager {
 
     const tempRoot = join(this.paths.userDataRoot, `.maibot-backup-import-${Date.now()}-${randomBytes(4).toString("hex")}`);
     await rm(tempRoot, { recursive: true, force: true });
-    await mkdir(tempRoot, { recursive: true });
+    await mkdir(tempRoot, { recursive: true, mode: 0o700 });
     try {
       let compressedReadBytes = 0;
       let lastExtractProgressAt = 0;
@@ -1172,6 +1263,8 @@ export class InitManager {
       const configDir = this.getMaiBotConfigDir();
       let backupDataDir: string | undefined;
       let backupConfigDir: string | undefined;
+      let dataReplaced = false;
+      let configReplaced = false;
 
       try {
         assertMaiBotBackupNotAborted(signal);
@@ -1184,6 +1277,7 @@ export class InitManager {
             currentPath: dataDir,
           });
           backupDataDir = await this.retireExistingPath(dataDir, importedAt);
+          dataReplaced = true;
           result.backupDataDir = backupDataDir;
           emitMaiBotBackupProgress(onProgress, {
             operation: "import",
@@ -1206,6 +1300,7 @@ export class InitManager {
             currentPath: configDir,
           });
           backupConfigDir = await this.retireExistingPath(configDir, importedAt);
+          configReplaced = true;
           result.backupConfigDir = backupConfigDir;
           emitMaiBotBackupProgress(onProgress, {
             operation: "import",
@@ -1230,8 +1325,8 @@ export class InitManager {
             configDir,
             backupDataDir,
             backupConfigDir,
-            restoreData: hasData,
-            restoreConfig: hasConfig,
+            restoreData: dataReplaced,
+            restoreConfig: configReplaced,
           });
         } catch (rollbackError) {
           const importMessage = error instanceof Error ? error.message : String(error);
@@ -1263,6 +1358,7 @@ export class InitManager {
     fileName: MaiBotConfigFileName,
     sourcePath: string,
   ): Promise<MaiBotConfigImportResult> {
+    this.assertLegacyDataTools();
     if (fileName !== "bot_config.toml" && fileName !== "model_config.toml") {
       throw new Error(`Unsupported config file name: ${fileName}`);
     }
@@ -1304,6 +1400,7 @@ export class InitManager {
    * Prepare the writable MaiBot module data directory.
    */
   async importMaiBotDatabase(sourcePath: string): Promise<MaiBotDataImportResult> {
+    this.assertLegacyDataTools();
     if (!sourcePath) {
       throw new Error("未选择数据库文件");
     }
@@ -1316,8 +1413,27 @@ export class InitManager {
     }
 
     const dataDir = this.getMaiBotDataDir();
-    await mkdir(dataDir, { recursive: true });
     const destPath = join(dataDir, "MaiBot.db");
+    // A raw DB copy must not omit committed source WAL rows or reconnect a
+    // replacement DB to the old target WAL. Do not checkpoint/open either DB.
+    for (const database of [sourcePath, destPath]) {
+      for (const suffix of ["-wal", "-shm", "-journal"]) {
+        try { await lstat(database + suffix); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
+        throw new Error("SQLite 数据库仍有 WAL／SHM／journal 配套文件；未修改来源或目标。请先在原环境停止写入并建立一致性备份，不能只复制主 DB。");
+      }
+    }
+    const readSchema = async (path: string): Promise<number> => {
+      const file = await open(path, "r");
+      try {
+        const header = Buffer.alloc(100), { bytesRead } = await file.read(header, 0, header.length, 0);
+        if (bytesRead !== 100 || !header.subarray(0, 16).equals(Buffer.from("SQLite format 3\0"))) throw new Error("SQLite 数据库文件头无效，未替换原资料");
+        return header.readUInt32BE(60); // SQLite file format: PRAGMA user_version.
+      } finally { await file.close(); }
+    };
+    if (!existsSync(destPath)) throw new Error("请先在相同 Core 版本的新实例初始化 SQLite 数据库，再导入一致性副本；目前无法确认目标 schema，未修改资料");
+    if (await readSchema(sourcePath) !== await readSchema(destPath)) throw new Error("SQLite 来源与目标 schema 不同，禁止直接覆盖；请使用经审查的 Core 迁移与配对恢复流程");
+    await mkdir(dataDir, { recursive: true });
 
     let backupPath: string | undefined;
     if (existsSync(destPath)) {
@@ -1341,6 +1457,7 @@ export class InitManager {
    * Only applies to writable module directories; bundled template mode refuses to run this.
    */
   async resetMaiBotData(): Promise<MaiBotDataResetResult> {
+    this.assertLegacyDataTools();
     if (samePath(this.paths.maibotRoot, join(this.paths.bundledModulesRoot, "MaiBot"))) {
       throw new Error("当前指向内置模板目录，拒绝清空数据；请在打包后的环境执行。");
     }
@@ -1362,6 +1479,7 @@ export class InitManager {
   }
 
   async getMaiBotStorageStats(): Promise<MaiBotStorageStats> {
+    this.assertLegacyDataTools();
     const dataDir = this.getMaiBotDataDir();
     const logsDir = join(this.paths.maibotRoot, "logs");
     const databasePaths = ["MaiBot.db", "MaiBot.db-shm", "MaiBot.db-wal"].map((fileName) => join(dataDir, fileName));
@@ -1471,6 +1589,7 @@ export class InitManager {
   }
 
   async cleanupMaiBotStorage(target: MaiBotStorageCleanupTarget): Promise<MaiBotStorageCleanupResult> {
+    this.assertLegacyDataTools();
     if (samePath(this.paths.maibotRoot, join(this.paths.bundledModulesRoot, "MaiBot"))) {
       throw new Error("当前指向内置模板目录，拒绝清理数据；请在打包后的环境执行。");
     }
@@ -1551,8 +1670,8 @@ export class InitManager {
     if (!existsSync(targetPath)) {
       return undefined;
     }
-    const backupPath = `${targetPath}.bak.${timestamp}`;
-    await rm(backupPath, { recursive: true, force: true });
+    const backupPath = `${targetPath}.bak.${timestamp}-${randomBytes(8).toString("hex")}`;
+    if (existsSync(backupPath)) throw new Error("备份目录已存在，拒绝覆盖旧备份。");
     await rename(targetPath, backupPath);
     return backupPath;
   }
@@ -1575,6 +1694,7 @@ export class InitManager {
     const errors: string[] = [];
     const rollbackPath = async (targetPath: string, backupPath: string | undefined): Promise<void> => {
       try {
+        if (backupPath && !existsSync(backupPath)) throw new Error(`回退备份不存在，保留当前目录等待人工恢复: ${backupPath}`);
         await rm(targetPath, { recursive: true, force: true });
         if (backupPath && existsSync(backupPath)) {
           await rename(backupPath, targetPath);
@@ -1602,7 +1722,7 @@ export class InitManager {
     onFileCopied?: (targetPath: string, sizeBytes: number) => void,
   ): Promise<void> {
     assertMaiBotBackupNotAborted(signal);
-    await mkdir(targetDir, { recursive: true });
+    await mkdir(targetDir, { recursive: true, mode: 0o700 });
     const entries = await readdir(sourceDir, { withFileTypes: true });
     for (const entry of entries) {
       assertMaiBotBackupNotAborted(signal);
@@ -1626,9 +1746,9 @@ export class InitManager {
     signal?: AbortSignal,
   ): Promise<void> {
     assertMaiBotBackupNotAborted(signal);
-    await mkdir(dirname(targetPath), { recursive: true });
+    await mkdir(dirname(targetPath), { recursive: true, mode: 0o700 });
     const input = createReadStream(sourcePath);
-    const output = createWriteStream(targetPath);
+    const output = createWriteStream(targetPath, { flags: "wx", mode: 0o600 });
     signal?.addEventListener("abort", () => {
       const error = createMaiBotBackupAbortError();
       input.destroy(error);
@@ -1710,14 +1830,22 @@ export class InitManager {
   async ensureModulesReady(onProgress?: (progress: MaiBotModuleUpdateProgress) => void): Promise<string[]> {
     return [
       ...(await this.ensureServiceReady("maibot", onProgress)),
-      ...(await this.ensureServiceReady("napcat")),
+      ...(componentPolicy(this.platform).requiresProtocol && this.getQqProtocolSync() !== "official" ? await this.ensureServiceReady("napcat") : []),
     ];
   }
 
   async ensureServiceReady(serviceId: ServiceId, onProgress?: (progress: MaiBotModuleUpdateProgress) => void): Promise<string[]> {
+    const policy = componentPolicy(this.platform);
+    if (serviceId === "napcat") {
+      requireLocalProtocol(this.platform);
+      this.protocols.assertAvailableBackend(this.getQqBackendSync());
+      if (this.getQqBackendSync() === "snowluma" || !existsSync(join(this.paths.napcatRoot, "NapCatWinBootMain.exe"))) return [];
+      const launcher = await this.ensureNapCatLauncher();
+      return launcher ? [launcher] : [];
+    }
     await mkdir(this.paths.logsRoot, { recursive: true });
 
-    if (!existsSync(this.paths.bundledModulesRoot)) {
+    if (!existsSync(this.paths.bundledModulesRoot) && !(policy.coreOnly && serviceId === "maibot" && isMaiBotPackageMode(this.paths))) {
       throw new Error(`内置 modules 模板缺失: ${this.paths.bundledModulesRoot}`);
     }
 
@@ -1727,51 +1855,15 @@ export class InitManager {
       const changedFiles = packageMode ? [] : await this.ensureBundledModuleSubtree("MaiBot", ["bot.py"], {
         excludeRelativePaths: [NAPCAT_ADAPTER_DIR, SNOWLUMA_ADAPTER_DIR, QQ_OFFICIAL_ADAPTER_DIR],
       });
-      changedFiles.push(...(await this.ensureBundledMaiBotPluginSubtree(SNOWLUMA_ADAPTER_DIR, ["plugin.py"], SNOWLUMA_ADAPTER_PLUGIN_ID)));
-      changedFiles.push(...(await this.ensureBundledMaiBotPluginSubtree(QQ_OFFICIAL_ADAPTER_DIR, ["plugin.py", "settings.py", "codec.py", "_manifest.json"], QQ_OFFICIAL_ADAPTER_PLUGIN_ID)));
+      if (!policy.coreOnly) {
+        changedFiles.push(...(await this.ensureBundledMaiBotPluginSubtree(SNOWLUMA_ADAPTER_DIR, ["plugin.py"], SNOWLUMA_ADAPTER_PLUGIN_ID)));
+        changedFiles.push(...(await this.ensureBundledMaiBotPluginSubtree(QQ_OFFICIAL_ADAPTER_DIR, ["plugin.py", "settings.py", "codec.py", "_manifest.json"], QQ_OFFICIAL_ADAPTER_PLUGIN_ID)));
+      }
       const repairedConfig = packageMode ? undefined : await this.repairBotConfigVersionInfo();
       return [...changedFiles, ...(repairedConfig ? [repairedConfig] : [])];
     }
 
-    const qqBackend = await this.readQqBackend();
-    if (qqBackend === "snowluma") {
-      return this.ensureBundledModuleSubtree("SnowLuma", [
-        "node.exe",
-        "index.mjs",
-        "launcher.bat",
-      ], {
-        excludeRelativePaths: ["config", "data", "logs"],
-      });
-    }
-
-    const napcatRequiredPaths = process.platform === "darwin"
-      ? [
-          "napcat.mjs",
-          "napcat-macos-launch.sh",
-          join("node_modules", "express", "package.json"),
-          join("node_modules", "ws", "package.json"),
-        ]
-      : [
-          "node.exe",
-          "index.js",
-          "config.json",
-          join("napcat", "package.json"),
-        ];
-    const changedFiles = await this.ensureBundledModuleSubtree("napcat", napcatRequiredPaths, {
-      excludeRelativePaths: [
-        "config",
-        "data",
-        "logs",
-        join("napcat", "config"),
-        join("napcat", "data"),
-        join("napcat", "logs"),
-      ],
-    });
-    const launcher = await this.ensureNapCatLauncher();
-    if (launcher) {
-      changedFiles.push(launcher);
-    }
-    return changedFiles;
+    return [];
   }
 
   /**
@@ -1809,7 +1901,8 @@ export class InitManager {
   }
 
   getGitPath(): Promise<string | undefined> {
-    return resolveGitPath(this.paths.runtimeRoot);
+    // /usr/bin/git is a CLT installer shim on a clean Mac, not a bundled runtime.
+    return resolveGitPath(this.paths.runtimeRoot, !componentPolicy(this.platform).coreOnly);
   }
 
   private getPythonRoot(): string {
@@ -1818,13 +1911,7 @@ export class InitManager {
 
   private getBundledPythonCandidates(): string[] {
     const root = this.getPythonRoot();
-    return [
-      join(root, "python.exe"),
-      join(root, "bin", "python.exe"),
-      join(root, "python"),
-      join(root, "bin", "python3"),
-      join(root, "bin", "python"),
-    ];
+    return pythonCandidates(root);
   }
 
   private getBundledPythonPath(): string | undefined {
@@ -2009,9 +2096,11 @@ export class InitManager {
       restoredPackage: false,
       cleanedRuntime: false,
     };
-    if (process.platform !== "darwin") {
+    if (this.platform !== "darwin") {
       return result;
     }
+
+    requireLocalProtocol(this.platform);
 
     const qqApp = process.env.NAPCAT_QQ_APP?.trim() || "/Applications/QQ.app";
     const qqPackage = join(qqApp, "Contents", "Resources", "app", "package.json");
@@ -2070,15 +2159,20 @@ export class InitManager {
   }
 
   readMaiBotWebUiEndpointSync(): MaiBotWebUiEndpoint {
+    if (workspaceDeployment(readMaiBotDeployment(this.paths.maibotRoot))) {
+      try {return readMacHostEndpoint(this.paths.maibotRoot);}
+      catch {return {...buildMaiBotWebUiEndpoint(),fallbackUsed:true,fallbackReason:"宿主HTTP设定无效；停止启动与自动登入，请从GUI恢复配对资料"};}
+    }
     const fallback = buildMaiBotWebUiEndpoint();
     const configPath = this.botConfigPath();
     let reason = "未找到 WebUI 配置，已使用默认地址";
     try {
       const document = parseToml(readFileSync(configPath, "utf8"));
-      const config = document.webui;
+      // Core >= 1.3 uses [http] with a host list; preserve legacy [webui].
+      const config = document.http ?? document.webui;
       if (config && typeof config === "object" && !Array.isArray(config) && !(config instanceof Date)) {
         return {
-          ...buildMaiBotWebUiEndpoint(asString(config["host"], fallback.host), asTcpPort(config["port"], fallback.port)),
+          ...buildMaiBotWebUiEndpoint(asString(Array.isArray(config["host"]) ? config["host"].find(host => typeof host === "string" && ["127.0.0.1", "::1", "localhost"].includes(host)) ?? config["host"][0] : config["host"], fallback.host), asTcpPort(config["port"], fallback.port)),
           sourcePath: configPath,
         };
       }
@@ -2092,7 +2186,7 @@ export class InitManager {
 
   /** Read only the active instance's token; missing credentials use normal login. */
   async readMaiBotWebUiToken(): Promise<{ token?: string; exists: boolean; error?: string }> {
-    const tokenPath = join(this.paths.maibotRoot, "data", "webui.json");
+    const tokenPath = join(this.paths.maibotRoot, workspaceDeployment(readMaiBotDeployment(this.paths.maibotRoot)) ? "host" : "data", "webui.json");
     try {
       const raw = JSON.parse(await readFile(tokenPath, "utf8")) as { access_token?: unknown };
       if (typeof raw.access_token === "string" && raw.access_token.length > 0) {
@@ -2107,6 +2201,18 @@ export class InitManager {
 
   private botConfigPath(): string {
     return join(this.paths.maibotRoot, "config", "bot_config.toml");
+  }
+
+  /** Read-only presentation of the same guard used immediately before writes. */
+  getLegacyDataToolsProblem(): string | undefined {
+    try { this.assertLegacyDataTools(); return undefined; }
+    catch (error) { return toDetail(error); }
+  }
+
+  private assertLegacyDataTools():void {
+    // Missing/stale deployment metadata must not make retained Host/Bot data
+    // eligible for legacy single-Bot operations. Never follow marker links.
+    if(macSingleBotLayoutProblem(this.paths.maibotRoot)||workspaceDeployment(readMaiBotDeployment(this.paths.maibotRoot)))throw new Error("宿主工作区不可使用旧版单Bot汇入／汇出／清空操作；未修改资料。请使用官方Dashboard的工作区资料管理，或OneKey完整配对快照恢复。");
   }
 
   private agreementSourcePath(fileName: string): string {
@@ -2227,23 +2333,25 @@ export class InitManager {
     }
 
     const checks: InitCheck[] = [];
+    const coreOnly = componentPolicy(this.platform).coreOnly;
+    const pythonRecovery = coreOnly ? {} : { actionLabel: "下载 Python", actionUrl: PYTHON_DOWNLOAD_URL };
+    const pythonRecoveryDetail = coreOnly ? "；请修复或重新安装 Alpha App 的内置运行时，无需安装全局 Python" : "";
     const python = this.getPythonPath();
     if (!existsSync(python)) {
       checks.push({
         id: "python-dependencies",
         label: "Python 依赖完整性",
         status: "error",
-        detail: `未找到内置 Python ${PYTHON_MINIMUM_VERSION}+，无法检查依赖`,
+        detail: `未找到内置 Python ${PYTHON_MINIMUM_VERSION}+，无法检查依赖${pythonRecoveryDetail}`,
         path: python,
-        actionLabel: "下载 Python",
-        actionUrl: PYTHON_DOWNLOAD_URL,
+        ...pythonRecovery,
       });
     } else {
       try {
         const output = await runProcess(
           python,
           [
-            "-c",
+            "-B", "-c",
             [
               "import sys, ssl, sqlite3, tomllib",
               `minimum = (${PYTHON_MINIMUM_VERSION.split(".").join(", ")})`,
@@ -2266,15 +2374,14 @@ export class InitManager {
           id: "python-runtime-smoke",
           label: "Python 标准库",
           status: "error",
-          detail: `Python 版本或标准库不符合要求: ${toDetail(error)}`,
+          detail: `Python 版本或标准库不符合要求: ${toDetail(error)}${pythonRecoveryDetail}`,
           path: python,
-          actionLabel: "下载 Python",
-          actionUrl: PYTHON_DOWNLOAD_URL,
+          ...pythonRecovery,
         });
       }
 
       try {
-        const output = await runProcess(python, ["-m", "pip", "check"], this.paths.installRoot, 15_000);
+        const output = await runProcess(python, ["-B", "-m", "pip", "check"], this.paths.installRoot, 15_000);
         checks.push({
           id: "python-pip-check",
           label: "Python 包依赖",
@@ -2297,10 +2404,9 @@ export class InitManager {
                 id: "python-pip-check",
                 label: "Python 包依赖",
                 status: "error",
-                detail: `pip 检查失败: ${detail}`,
+                detail: `pip 检查失败: ${detail}${pythonRecoveryDetail}`,
                 path: python,
-                actionLabel: "下载 Python",
-                actionUrl: PYTHON_DOWNLOAD_URL,
+                ...pythonRecovery,
               },
         );
       }
@@ -2311,11 +2417,10 @@ export class InitManager {
       checks.push({
         id: "git-runtime",
         label: "Git",
-        status: isMaiBotPackageMode(this.paths) ? "warning" : "error",
-        detail: "未找到可用 Git",
+        status: coreOnly || isMaiBotPackageMode(this.paths) ? "warning" : "error",
+        detail: coreOnly ? "未打包 Git；Core 的 PyPI 安装和启动不需要 Git" : "未找到可用 Git",
         path: git,
-        actionLabel: "下载 Git",
-        actionUrl: GIT_DOWNLOAD_URL,
+        ...(coreOnly ? {} : { actionLabel: "下载 Git", actionUrl: GIT_DOWNLOAD_URL }),
       });
     } else {
       checks.push({

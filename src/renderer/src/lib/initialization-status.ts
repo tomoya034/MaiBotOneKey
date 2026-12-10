@@ -1,4 +1,40 @@
-import type { MaiBotModuleUpdateProgress, ServiceDescriptor } from "@shared/contracts";
+import type { LogEntry, MaiBotModuleUpdateProgress, ServiceDescriptor } from "@shared/contracts";
+import { maiBotUpdateErrorSummary } from "@shared/maibot-update-error";
+
+export interface StartupDownloadProgress {
+  percent: number | null;
+  label: string;
+}
+
+export function startupDownloadProgress(logs: readonly LogEntry[], startedAt: number): StartupDownloadProgress | undefined {
+  for (let index = logs.length - 1; index >= 0; index--) {
+    const { message, timestamp } = logs[index];
+    if (timestamp < startedAt) break;
+    if (/^(?:start failed:|startup dependency upgrade completed:)/u.test(message)) return;
+
+    const pip = /^(?:startup dependency upgrade|MaiBot preparation):\s*(.*)$/u.exec(message)?.[1];
+    if (!pip) continue;
+    const progress = /^下载进度 (.+)（(\d+)%）$/u.exec(pip);
+    if (progress) return { percent: Number(progress[2]), label: progress[1] };
+    if (pip.startsWith("已下载 ")) return { percent: null, label: pip.slice("已下载 ".length) };
+    if (pip.startsWith("Downloading ")) return { percent: null, label: "下载中" };
+    if (/^(?:Successfully installed|验证包与 Python 环境)/u.test(pip)) return;
+    if (pip.startsWith("Installing ")) return { percent: null, label: "安装中" };
+    if (/^(?:Collecting |Using cached |WARNING: Retrying|ERROR:|失败原因：|pip install |checking MaiBot dependencies)/u.test(pip)) {
+      return { percent: null, label: "准备文件中" };
+    }
+  }
+}
+
+/** A failed automatic launch needs an explicit retry, not another installation. */
+export function canAutoStartInitialization(service: ServiceDescriptor | undefined): boolean {
+  return !service || service.status === "stopped";
+}
+
+export function canRetryInitialization(service: ServiceDescriptor | undefined, localFailure: boolean, busy: boolean): boolean {
+  return !busy && (!service || service.status === "error" || service.status === "stopped")
+    && (localFailure || service?.status === "error");
+}
 
 export function canRestartDependencyDownload(
   service: ServiceDescriptor | undefined,
@@ -18,7 +54,7 @@ export function initializationStatus(
       ? { progress: 100, detail: "MaiCore 已启动，正在进入首次配置" }
       : { progress: 90, detail: "正在等待 MaiBot WebUI 就绪" };
   }
-  if (service?.status === "error") return { progress: 0, detail: service.error ?? service.detail ?? "MaiBot 启动失败" };
+  if (service?.status === "error" && !busy) return { progress: 0, detail: maiBotUpdateErrorSummary(service.error ?? service.detail ?? "MaiBot 启动失败") };
   if (preparation && (busy || service?.status === "starting")) {
     return {
       // Installation is only part of startup; reaching WebUI readiness owns 100%.

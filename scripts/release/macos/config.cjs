@@ -1,0 +1,57 @@
+const { resolve } = require("node:path");
+const { readFileSync } = require("node:fs");
+const electron = require("../../../resources/macos/electron-runtime.json");
+const git = require("../../../resources/macos/git-runtime.json");
+const dashboards = JSON.parse(readFileSync(resolve(__dirname, "../../../resources/macos/dashboard/sanitized-wheels.json"), "utf8"));
+// Standalone config, not an extension of package.json's Windows/global payload.
+module.exports = {
+  extends: null,
+  appId: "org.maibot.onekey.macos.alpha",
+  productName: "MaiBot OneKey",
+  extraMetadata: { version: "0.1.0-alpha.5" },
+  buildVersion: "0.1.95",
+  electronVersion: electron.version,
+  electronDist: resolve(`.cache/macos-payload/electron-${electron.version}`),
+  npmRebuild: false,
+  buildDependenciesFromSource: false,
+  directories: { output: "release/macos-alpha5.noindex", buildResources: "resources" },
+  asarUnpack: ["node_modules/node-pty/**"],
+  files: ["out/**", "package.json", "node_modules/node-pty/**", "node_modules/node-addon-api/**",
+    "!node_modules/node-pty/prebuilds/win32-*/**", "!node_modules/node-pty/prebuilds/linux-*/**",
+    "!node_modules/node-pty/prebuilds/darwin-x64/**", "!node_modules/node-pty/deps/**",
+    "!node_modules/node-pty/src/**", "!node_modules/node-pty/build/**", "!node_modules/node-pty/tools/**",
+    "!**/*.exe", "!**/*.dll", "!**/*.bat", "!**/*.cmd"],
+  extraResources: [
+    { from: "resources/macos/policy-trust.json", to: "macos-update/policy-trust.json" },
+    { from: "resources/macos/compatibility.json", to: "macos-update/compatibility.json" },
+    { from: "resources/macos/verify-instance.py", to: "macos-update/verify-instance.py" },
+    { from: "resources/macos/verify-workspace.py", to: "macos-update/verify-workspace.py" },
+    { from: "resources/macos/scan-dashboard-wheel.py", to: "macos-update/scan-dashboard-wheel.py" },
+    { from: "resources/macos/import-data.py", to: "macos-update/import-data.py" },
+    { from: "resources/macos/host-entry.py", to: "macos-update/host-entry.py" },
+    // Include only the reviewed replacements for the currently supported pairs.
+    { from: "resources/macos/dashboard", to: "macos-update/dashboard",
+      filter: ["sanitized-wheels.json", "provenance.json", ...Object.values(dashboards).map(wheel => wheel.filename)] },
+    { from: "resources/maibot-package", to: "maibot" },
+    { from: "resources/icon.png", to: "icon.png" },
+    { from: "resources/tray-icon.png", to: "tray-icon.png" },
+    { from: "resources/app-icons", to: "app-icons" },
+    { from: "runtime/python", to: "runtime/python", filter: ["**/*", "!**/__pycache__/**", "!**/*.pyc"] },
+    { from: `.cache/macos-payload/git-${git.version}`, to: "runtime/git" },
+    { from: "resources/macos/git-runtime.json", to: "runtime/git-runtime.json" },
+    { from: "resources/macos/runtime-manifest.json", to: "runtime/manifest.json" },
+    { from: ".cache/macos-payload/node-pty-native.json", to: "runtime/node-pty-native.json" },
+    { from: "resources/macos/electron-runtime.json", to: "runtime/electron-runtime.json" },
+    { from: "LICENSE", to: "LICENSE-OneKey.txt" },
+    { from: "resources/macos/THIRD_PARTY_NOTICES.md", to: "THIRD_PARTY_NOTICES.md" },
+    { from: "src/renderer/src/assets/fonts/PixelifySans-OFL.txt", to: "PixelifySans-OFL.txt" },
+  ],
+  mac: { target: [{ target: "dir", arch: ["arm64"] }], icon: "resources/icon.icns", identity: "-",
+    sign: require("./sign-qa.cjs"),
+    extendInfo: { CFBundleShortVersionString: "0.1.0" },
+    hardenedRuntime: false, notarize: false, minimumSystemVersion: "14.0",
+    artifactName: "MaiBot-OneKey-macOS-Alpha-0.1-arm64.${ext}",
+  },
+  dmg: { sign: false, writeUpdateInfo: false },
+  publish: null,
+};

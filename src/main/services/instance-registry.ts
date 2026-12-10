@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, copyFileSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { isLockOwnerAlive } from "./lock-owner";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { LauncherInstance, LauncherInstanceState, InstanceCreateRequest, RuntimeResourcePathKey } from "../../shared/contracts";
 import { readStoredResourcePaths } from "./runtime-resource-paths";
 import { ensureSharedProtocols, readSharedProtocols } from "./shared-protocols";
+import { readMaiBotDeployment } from "./maibot-deployment-state";
+import { macManagedLayoutProblem } from "./macos-runtime-layout";
 
 const keys: RuntimeResourcePathKey[] = ["maibot", "napcat", "snowluma"];
 export function instancePath(path: string): string {
@@ -45,7 +47,11 @@ export class InstanceRegistry {
     mkdirSync(this.root, { recursive: true });
     const temp = `${this.file}.${randomUUID()}.tmp`;
     const stored = readSharedProtocols(this.root) ? { ...data, instances: data.instances.map(item => ({ ...item, paths: { maibot: item.paths.maibot } })) } : data;
-    try { writeFileSync(temp, `${JSON.stringify(stored, null, 2)}\n`, { flag: "wx" }); renameSync(temp, this.file); }
+    try {
+      writeFileSync(temp, `${JSON.stringify(stored, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+      if (process.platform === "darwin" && existsSync(this.file)) copyFileSync(this.file, `${this.file}.backup`);
+      renameSync(temp, this.file);
+    }
     finally { if (existsSync(temp)) unlinkSync(temp); }
   }
   private mutate<T>(action: () => T): T {
@@ -63,7 +69,7 @@ export class InstanceRegistry {
     }
     try { return action(); } finally { unlinkSync(lock); }
   }
-  initialize(legacyRoot: string, legacyResourceRoot: string, seedRoot?: string, scanLegacy = false, protectedRoots: string[] = []): LauncherInstanceState {
+  initialize(legacyRoot: string, legacyResourceRoot: string, seedRoot?: string, scanLegacy = false, protectedRoots: string[] = [], freshInstancesRoot?: string): LauncherInstanceState {
     return this.mutate(() => {
       const data: LauncherInstanceState = existsSync(this.file) ? this.read() : { version: 1, activeId: "", instances: [] };
       const candidates = new Set([legacyRoot]);
@@ -85,7 +91,7 @@ export class InstanceRegistry {
       }
       if (!data.instances.length) {
         const id = randomUUID(), settingsRoot = join(this.root, "profiles", id);
-        const resourceRoot = seedRoot?.trim() ? this.validPath(seedRoot) : legacyResourceRoot;
+        const resourceRoot = seedRoot?.trim() ? this.validPath(seedRoot) : freshInstancesRoot ? join(freshInstancesRoot, id) : legacyResourceRoot;
         const item: LauncherInstance = { id, name: "默认实例", settingsRoot, resourceRoot, paths: componentDefaults(resourceRoot) };
         if (seedRoot) {
           this.validatePaths(item.paths, [], [this.root, ...protectedRoots]);
@@ -136,7 +142,7 @@ export class InstanceRegistry {
   assertAvailable(paths: LauncherInstance["paths"], activeId: string, protectedRoots: string[]): void {
     this.validatePaths(paths, this.read().instances.filter(item => item.id !== activeId), protectedRoots);
   }
-  create(request: InstanceCreateRequest, protectedRoots: string[]): LauncherInstanceState {
+  create(request: InstanceCreateRequest, protectedRoots: string[], importedId?: string): LauncherInstanceState {
     return this.mutate(() => {
       if (!request || !["new", "existing"].includes(request.mode) || typeof request.name !== "string" || !request.name.trim() || request.name.length > 80) throw new Error("请输入 1–80 字的实例名称。");
       const data = this.read();
@@ -148,9 +154,20 @@ export class InstanceRegistry {
         if (existsSync(paths.maibot) && readdirSync(paths.maibot).length) throw new Error("新实例需要空组件目录；接入已有文件请使用“接入已有实例”。");
       } else {
         const root = paths.maibot;
-        if (!(existsSync(join(root, "bot.py")) && existsSync(join(root, "src"))) && !(existsSync(join(root, ".onekey-deployment.json")) && existsSync(join(root, "config", "bot_config.toml")) && existsSync(join(root, "config", "model_config.toml")))) throw new Error("所选 MaiBot 目录不是有效的源码或已部署实例。");
+        const source = existsSync(join(root, "bot.py")) && existsSync(join(root, "src"));
+        const deployment = importedId || (process.platform === "darwin" && !source) ? readMaiBotDeployment(root) : undefined;
+        const workspace = deployment?.workspace;
+        if (workspace && !importedId) {
+          const problem = macManagedLayoutProblem(root, deployment);
+          if (problem) throw new Error(problem);
+        } else {
+          const importedWorkspace = workspace?.bots.length === 1 && workspace.bots.every(bot => bot.directory === `bots/${bot.id}` && existsSync(join(root, bot.directory, "config/bot_config.toml")) && existsSync(join(root, bot.directory, "config/model_config.toml")));
+          const legacy = existsSync(join(root, ".onekey-deployment.json")) && existsSync(join(root, "config", "bot_config.toml")) && existsSync(join(root, "config", "model_config.toml"));
+          if (!source && !legacy && !importedWorkspace) throw new Error("所选 MaiBot 目录不是有效的源码或已部署实例。");
+        }
       }
-      const id = randomUUID(), settingsRoot = join(this.root, "profiles", id);
+      if (importedId !== undefined && (!/^[a-f0-9-]{36}$/u.test(importedId) || data.instances.some(item => item.id === importedId))) throw new Error("匯入實例身分無效或重複");
+      const id = importedId ?? randomUUID(), settingsRoot = join(this.root, "profiles", id);
       data.instances.push({ id, name: request.name.trim(), settingsRoot, resourceRoot: settingsRoot, paths, attached: request.mode === "existing" });
       this.write(data); return this.snapshot();
     });

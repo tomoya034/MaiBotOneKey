@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "targets": {
+    "1.3.18": {
+      "coreSha256": "283c5d34f5b786ab67a35f148c44c60f135cc5ea353e072ba1c25dae7a35ce4b",
+      "dashboard": "1.9.12",
+      "dashboardSha256": "d7a13f31c7c5f94d51c6e26a414f5e613078ac56f7aa90555b7073792af41453"
+    },
+    "1.3.19": {
+      "coreSha256": "9156a50e2fd03e9ea141b5c95c70bb23daa2ab172317f1a265988476c42e96b0",
+      "dashboard": "1.9.13",
+      "patchedDashboard": "1.9.13+onekey.alpha5.clean1",
+      "dashboardSha256": "b582a9a16427243858d43cee4958aca506eac85097eca5f85a6c3083fe957077"
+    },
+    "1.4.3": {
+      "coreSha256": "e619d37821f1cf93d96534bca100f9ede7847aa2df2c6f12f0588f22cd100290",
+      "dashboard": "1.10.3",
+      "dashboardSha256": "bc67399b9dec55d2c9bd93537c34eed03231c60ea91483c1211e088015c29710",
+      "runtimeLayout": "host-bots-v1",
+      "sdkVersion": "2.22.1",
+      "dataSchema": 48,
+      "approval": "general",
+      "localCapabilities": true,
+      "from": [
+        "fresh",
+        "1.3.18",
+        "1.3.19",
+        "1.4.3"
+      ],
+      "replacesPrivatePatch": {
+        "versions": [
+          "1.9.13+onekey.alpha5",
+          "1.9.13+onekey.alpha5.clean1"
+        ],
+        "evidenceUrl": "https://github.com/Mai-with-u/MaiBot/tree/e5391507531706a8bfce011d55ed94628039f2de/dashboard"
+      }
+    },
+    "1.4.9": {
+      "coreSha256": "50561135d39b67363a55287b9baff5e7e28758ff01d6585b623123002f9a1f67",
+      "dashboard": "1.10.9",
+      "dashboardSha256": "554dc09c83677ff1c55698dbc896091c9cf12d3da1c626b9cfa20d3caefc51b1",
+      "runtimeLayout": "host-bots-v1",
+      "sdkVersion": "2.23.0",
+      "dataSchema": 63,
+      "approval": "general",
+      "localCapabilities": true,
+      "from": [
+        "fresh",
+        "1.4.3",
+        "1.4.9"
+      ]
+    }
+  },
+  "patch": {
+    "sha256": "a6f6ea821baff1e6d310e71597da13817734682ecbc32632519d8c7c48f0929f",
+    "version": "1.9.13+onekey.alpha5.clean1",
+    "filename": "maibot_dashboard-1.9.13+onekey.alpha5.clean1-py3-none-any.whl",
+    "commit": "fd86b13654ef3e1e560695e75642421c605f7f5f"
+  },
+  "managerApi": 2
+}

@@ -1,3 +1,13 @@
+export interface CompatibilityPolicyStatus {
+  source: "bundled" | "signed";
+  authority: string;
+  serial: number;
+  expiresAt?: string;
+  versions: string[];
+  onlineConfigured: boolean;
+  digest: string;
+}
+
 export type ServiceId = "maibot" | "napcat";
 export type QqBackend = "napcat" | "snowluma";
 export type QqProtocol = QqBackend | "official";
@@ -19,8 +29,6 @@ export type ServiceHealth =
 export type LogSource = ServiceId | "desktop";
 
 export type LogStream = "stdout" | "stderr" | "system";
-export type LocalChatConnectionState = "idle" | "connecting" | "connected" | "error";
-export type LocalChatMessageRole = "user" | "bot" | "system" | "error";
 
 export type InitCheckStatus = "ok" | "warning" | "error";
 
@@ -46,6 +54,11 @@ export type PtyEncoding =
   | "utf16le";
 
 export interface ServiceDescriptor {
+  /** Current layout cannot safely use the legacy single-Bot data tools. */
+  legacyDataToolsProblem?: string;
+  /** Proven App-owned Host entry; HTTP transfer coordination also covers external browsers. */
+  hostTransfersCoordinated?: boolean;
+  support?: "supported" | "unsupported";
   id: ServiceId;
   name: string;
   port: number;
@@ -64,6 +77,15 @@ export interface ServiceDescriptor {
   logPath?: string;
   startedAt?: number;
   stoppedAt?: number;
+  error?: string;
+  maibotHost?: { instance: MaiBotInstanceStatus | null };
+}
+
+export interface MaiBotInstanceStatus {
+  id: string;
+  name: string;
+  status: ServiceStatus;
+  startedAt?: number;
   error?: string;
 }
 
@@ -166,6 +188,7 @@ export interface NetworkProxySettings {
 }
 
 export interface RuntimePaths {
+  appBundleRoot?: string;
   protocolSettingsRoot?: string;
   instanceRegistryRoot?: string;
   activeInstanceId?: string;
@@ -210,103 +233,6 @@ export interface InstanceCreateRequest {
   mode: "new" | "existing";
   paths: { maibot: string; napcat?: string; snowluma?: string };
 }
-
-export interface LocalChatClientInfo {
-  type?: "webui" | "launcher";
-  name?: string;
-  version?: string;
-}
-
-export interface LocalChatSendRequest {
-  content: string;
-  sessionId?: string;
-  userId?: string;
-  userName?: string;
-  port?: number;
-  client?: LocalChatClientInfo;
-  images?: LocalChatImageAttachment[];
-  emojis?: LocalChatImageAttachment[];
-  files?: LocalChatFileAttachment[];
-  voices?: LocalChatVoiceAttachment[];
-}
-
-export interface LocalChatConnectRequest {
-  port?: number;
-  sessionId?: string;
-  userId?: string;
-  userName?: string;
-  client?: LocalChatClientInfo;
-}
-
-export interface LocalChatMessageEvent {
-  id: string;
-  sessionId?: string;
-  role: LocalChatMessageRole;
-  content: string;
-  timestamp: number;
-  sender?: string;
-  images?: LocalChatImageAttachment[];
-  emojis?: LocalChatImageAttachment[];
-  files?: LocalChatFileAttachment[];
-  voices?: LocalChatVoiceAttachment[];
-  quote?: LocalChatMessageQuote;
-  kind?: "chat" | "planner";
-  final?: boolean;
-  plannerTools?: LocalChatPlannerToolCall[];
-}
-
-export interface LocalChatMessageQuote {
-  messageId?: string;
-  sender?: string;
-  content: string;
-}
-
-export interface LocalChatImageAttachment {
-  name?: string;
-  mimeType: string;
-  base64: string;
-  dataUrl?: string;
-  size?: number;
-}
-
-export interface LocalChatFileAttachment {
-  name: string;
-  mimeType: string;
-  base64: string;
-  size: number;
-}
-
-export interface LocalChatVoiceAttachment {
-  name?: string;
-  mimeType: string;
-  base64: string;
-  dataUrl?: string;
-  size?: number;
-}
-
-export interface LocalChatPlannerToolCall {
-  id?: string;
-  name: string;
-  arguments?: LocalChatPlannerToolArgument[];
-  argumentsText?: string;
-  resultText?: string;
-  success?: boolean;
-  durationMs?: number;
-}
-
-export interface LocalChatPlannerToolArgument {
-  key: string;
-  value: string;
-}
-
-export interface LocalChatStateEvent {
-  type: "state";
-  state: LocalChatConnectionState;
-  sessionId?: string;
-  url?: string;
-}
-
-export type LocalChatEvent = LocalChatMessageEvent | LocalChatStateEvent;
 
 export interface ModuleRuntimeVersions {
   snowlumaLocal?: string;
@@ -365,6 +291,10 @@ export interface SystemPerformanceSnapshot {
 
 export interface LauncherUpdateInfo {
   currentVersion: string;
+  /** No automatic release source is configured; availability is not a version check. */
+  manualUpdateOnly?: boolean;
+  /** Native staging installs after the normal, coordinated App exit. */
+  installMode?: "native-quit";
   latestTag?: string;
   latestVersion?: string;
   downloadTag?: string;
@@ -409,7 +339,8 @@ export interface LauncherUpdateDownloadProgress {
 
 export interface LauncherUpdateApplyResult {
   update: LauncherUpdateInfo;
-  installerPath: string;
+  /** Native macOS staging does not expose its private downloaded package path. */
+  installerPath?: string;
   started: boolean;
   willQuit: boolean;
 }
@@ -445,10 +376,15 @@ export type MaiBotSetupStatus = "pending" | "complete";
 
 export interface InitState {
   isReady: boolean;
+  coreReady?: boolean;
+  coreOnly?: boolean;
+  optionalComponents?: Array<{ id: "napcat" | "snowluma"; status: "supported" | "unsupported"; reason?: string }>;
   qqAccount?: string;
   qqBackend: QqBackend;
   qqProtocol?: QqProtocol;
   qqOfficialConfigured?: boolean;
+  napCatInstalled?: boolean;
+  snowLumaInstalled?: boolean;
   messagePlatformConfigured: boolean;
   checks: InitCheck[];
   repairedAt?: number;
@@ -478,6 +414,8 @@ export interface AgreementDocument {
 export interface StartupAgreementState {
   isDismissed: boolean;
   documents: AgreementDocument[];
+  candidateNoticeDigest?: string;
+  candidateSource?: { version: string; transactionId: string; instanceId?: string; coreSha256: string };
 }
 
 export interface StartupAgreementDismissResult {
@@ -493,6 +431,17 @@ export interface MaiBotDataImportResult {
   importedAt: number;
 }
 
+export interface CoreImportPreview {
+  token: string; sha256: string; bytes: number; expandedBytes: number; files: number;
+  sourceCore: string; targetCore: string; compatible: boolean; format: string; formatVersion: number;
+  botName: string; plugins: string[]; providers: string[]; warnings: string[];
+  database: { schema: number; integrity: string; messages: number; sessions: number; tables: Record<string, { rows: number; sha256: string }> };
+}
+export interface CoreImportProgress { phase: string; percent: number; detail: string }
+export interface CoreImportResult {
+  instanceId: string; root: string; botId: string; sourceSha256: string; messages: number; sessions: number;
+  schema: number; integrity: string; transaction: string; guiHistory: string;
+}
 export type MaiBotBackupEntry = "maibot/data" | "maibot/config";
 
 export interface MaiBotBackupManifestPathInfo {
@@ -613,32 +562,6 @@ export interface MaiBotStorageCleanupResult {
   cleanedAt: number;
 }
 
-export interface SnowLumaResetResult {
-  snowlumaRoot: string;
-  bundledRoot: string;
-  removed: boolean;
-  copied: boolean;
-  resetAt: number;
-}
-
-export type QqComponentUpgradeId = "napcat" | "snowluma";
-
-export interface QqComponentUpgradeEntry {
-  id: QqComponentUpgradeId;
-  name: string;
-  root: string;
-  bundledRoot: string;
-  preservedEntries: string[];
-  copied: boolean;
-  skipped: boolean;
-  upgradedAt: number;
-}
-
-export interface QqComponentUpgradeResult {
-  components: QqComponentUpgradeEntry[];
-  upgradedAt: number;
-}
-
 export interface LauncherResetResult {
   mode: "settings" | "all";
   root: string;
@@ -695,6 +618,7 @@ export interface MaiBotModuleUpdateProgress {
   percent: number;
   label: string;
   detail?: string;
+  requiresNoticeReview?: boolean;
   /** 完整原始错误，供更新窗口展开查看和复制。 */
   errorDetails?: string;
   cleanupWarning?: string;
@@ -886,6 +810,7 @@ export interface DesktopBridge {
   window: {
     minimize: () => Promise<void>;
     toggleMaximize: () => Promise<WindowState>;
+    toggleFullscreen: () => Promise<WindowState>;
     close: () => Promise<void>;
     setMiniMode: (enabled: boolean) => Promise<WindowState>;
     startResize: (edge: WindowResizeEdge, screenX: number, screenY: number) => Promise<WindowState>;
@@ -898,6 +823,7 @@ export interface DesktopBridge {
     getState: () => Promise<InitState>;
     getMaiBotSetupStatus: () => Promise<MaiBotSetupStatus>;
     repair: () => Promise<InitRepairResult>;
+    repairCorePorts: () => Promise<{ changed: boolean; detail: string }>;
   };
   protocols: {
     getLoginInfo: () => Promise<MessagePlatformLoginInfo>;
@@ -905,8 +831,6 @@ export interface DesktopBridge {
     saveSnowLumaWebuiPassword: (password: string) => Promise<void>;
     setQqBackend: (backend: QqBackend) => Promise<InitState>;
     setQqAccount: (request: QqAccountSetupRequest) => Promise<InitState>;
-    resetSnowLuma: () => Promise<SnowLumaResetResult>;
-    upgradeQqComponents: (component?: QqComponentUpgradeId) => Promise<QqComponentUpgradeResult>;
   };
   adapters: {
     syncQqConnections: () => Promise<InitRepairResult>;
@@ -915,13 +839,15 @@ export interface DesktopBridge {
   };
   agreements: {
     getState: () => Promise<StartupAgreementState>;
-    dismiss: () => Promise<StartupAgreementDismissResult>;
+    dismiss: (candidateNoticeDigest?: string) => Promise<StartupAgreementDismissResult>;
   };
   modules: {
+    compatibilityPolicy: (action: "status" | "refresh" | "import") => Promise<CompatibilityPolicyStatus | null>;
     refreshVersions: () => Promise<DesktopSnapshot>;
     checkMaiBotUpdate: (target: ModuleUpdateTarget) => Promise<MaiBotUpdateInfo>;
     updateMaiBot: (target?: ModuleUpdateTarget) => Promise<ModuleUpdateResult>;
     rollbackMaiBot: () => Promise<void>;
+    cancelMaiBotUpdate: () => Promise<boolean>;
     onMaiBotUpdateProgress: (callback: (progress: MaiBotModuleUpdateProgress) => void) => () => void;
     listMaiBotTags: () => Promise<ModuleTagOption[]>;
   };
@@ -930,6 +856,10 @@ export interface DesktopBridge {
     exportMaiBotBackup: () => Promise<MaiBotBackupExportResult | null>;
     importMaiBotBackup: () => Promise<MaiBotBackupImportResult | null>;
     cancelMaiBotBackupOperation: () => Promise<boolean>;
+    inspectCoreArchive: () => Promise<CoreImportPreview | null>;
+    importCoreArchiveToNewTest: (token: string) => Promise<CoreImportResult>;
+    cancelCoreImport: () => Promise<boolean>;
+    onCoreImportProgress: (callback: (progress: CoreImportProgress) => void) => () => void;
     importMaiBotDatabase: () => Promise<MaiBotDataImportResult | null>;
     importMaiBotConfig: (fileName: MaiBotConfigFileName) => Promise<MaiBotConfigImportResult | null>;
     getMaiBotStorageStats: () => Promise<MaiBotStorageStats>;
@@ -957,11 +887,15 @@ export interface DesktopBridge {
     installVersion: (request: PythonPackageInstallRequest) => Promise<PythonPackageInstallResult>;
   };
   services: {
-    start: (serviceId: ServiceId) => Promise<ServiceDescriptor>;
-    stop: (serviceId: ServiceId) => Promise<ServiceDescriptor>;
+    start: (serviceId: ServiceId, expectedBotId?: string) => Promise<ServiceDescriptor>;
+    stop: (serviceId: ServiceId, expectedBotId?: string) => Promise<ServiceDescriptor>;
     restart: (serviceId: ServiceId) => Promise<ServiceDescriptor>;
     startAll: () => Promise<ServiceDescriptor[]>;
     stopAll: () => Promise<ServiceDescriptor[]>;
+    selectMaiBotInstance: (botId: string | null) => Promise<void>;
+    startMaiBotHost: () => Promise<ServiceDescriptor>;
+    prepareMaiBotWebui: () => Promise<ServiceDescriptor>;
+    stopMaiBotHost: () => Promise<ServiceDescriptor>;
     refresh: () => Promise<ServiceDescriptor[]>;
     saveCommandConfig: (config: ServiceCommandUpdate) => Promise<ServiceCommandConfig[]>;
     resetCommandConfig: (serviceId: ServiceId) => Promise<ServiceCommandConfig[]>;
@@ -986,13 +920,6 @@ export interface DesktopBridge {
     list: () => Promise<LogEntry[]>;
     clear: () => Promise<void>;
     onEntry: (callback: (entry: LogEntry) => void) => () => void;
-  };
-  localChat: {
-    connect: (request?: LocalChatConnectRequest) => Promise<LocalChatConnectionState>;
-    disconnect: () => Promise<void>;
-    send: (request: LocalChatSendRequest) => Promise<LocalChatMessageEvent>;
-    listMessages: (request?: LocalChatConnectRequest) => Promise<LocalChatMessageEvent[]>;
-    onEvent: (callback: (event: LocalChatEvent) => void) => () => void;
   };
   pty: {
     start: (request: PtyStartRequest) => Promise<PtySessionSnapshot>;

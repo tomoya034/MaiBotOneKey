@@ -13,6 +13,56 @@ import { version as launcherVersion } from "../../package.json";
 const bundled = resolve("runtime/git");
 const systemGit = Bun.which("git");
 const nativeTest = test.skipIf(process.platform !== "win32" || !existsSync(join(bundled, "cmd/git.exe")));
+const macBundled = resolve(`.cache/macos-payload/git-${require("../../resources/macos/git-runtime.json").version}`);
+
+test.skipIf(process.platform !== "darwin" || !existsSync(join(macBundled, "bin/git")))("Mac package service injects portable Git for official plugins without system Git", async () => {
+  const root = await mkdtemp(join(tmpdir(), "onekey-mac-git-"));
+  const originalEnv = process.env;
+  let services: ServiceManager | undefined;
+  try {
+    process.env = { ...originalEnv, PATH: "/usr/sbin:/sbin", GIT_EXEC_PATH: "/missing/foreign/git-core" };
+    const runtimeRoot = join(root, "中文 空格/runtime");
+    await mkdir(runtimeRoot, { recursive: true });
+    await symlink(macBundled, join(runtimeRoot, "git"));
+    const paths = { maibotDevMode: "pypi", installRoot: root, userDataRoot: root, maibotRoot: root,
+      runtimeRoot, bundledModulesRoot: root, napcatRoot: root, snowlumaRoot: root, logsRoot: root } as RuntimePaths;
+    const init = new InitManager(paths);
+    init.getAgreementEnvVars = async () => ({});
+    init.ensureMaiBotPackage = async () => ({} as any);
+    init.ensureServiceReady = async () => [];
+    const git = await init.getGitPath();
+    expect(git).toBe(join(runtimeRoot, "git/bin/git"));
+    let started = false;
+    const pty = Object.assign(new EventEmitter(), {
+      list: () => [], kill() {},
+      start(request: { id: string; env: Record<string, string> }) {
+        expect(request.env.GIT_PYTHON_GIT_EXECUTABLE).toBe(git);
+        expect(request.env.GIT_EXEC_PATH).toBe(join(runtimeRoot, "git/libexec/git-core"));
+        const child = Bun.spawnSync(["git", "--version"], { env: { ...process.env, ...request.env }, stdout: "pipe", stderr: "pipe" });
+        expect(child.exitCode).toBe(0);
+        expect(child.stdout.toString().trim()).toBe(`git version ${require("../../resources/macos/git-runtime.json").version}`);
+        started = true;
+        return { id: request.id, pid: 123 };
+      },
+    });
+    services = new ServiceManager(paths, init, { append() {}, getServiceLogPath: () => join(root, "test.log") } as any, pty as any);
+    (services as any).assertPortsFree = async () => {};
+    (services as any).waitUntilReady = async () => {};
+    (services as any).resolveStartCommand = async () => ({ command: ["fixture-python"], commandLine: "fixture-python", cwd: root, requiredPaths: [] });
+    await services.start("maibot");
+    expect(started).toBe(true);
+    expect(process.env.PATH).toBe("/usr/sbin:/sbin");
+    expect(process.env.GIT_PYTHON_GIT_EXECUTABLE).toBe(originalEnv.GIT_PYTHON_GIT_EXECUTABLE);
+    expect(process.env.GIT_EXEC_PATH).toBe("/missing/foreign/git-core");
+    await rm(join(runtimeRoot, "git"));
+    // A clean Mac must never fall back to the CLT installer shim.
+    expect(await init.getGitPath()).toBeUndefined();
+  } finally {
+    services?.dispose();
+    process.env = originalEnv;
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 nativeTest("MaiBot gets bundled Git with no system Git and ignores a stale custom Git setting", async () => {
   const root = await mkdtemp(join(tmpdir(), "onekey-git-"));

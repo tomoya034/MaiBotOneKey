@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "policyId": "org.maibot.onekey.macos.alpha.compatibility",
+  "authority": "MaiBot OneKey macOS Private Alpha (not upstream MaiBot)",
+  "threshold": 1,
+  "keys": {
+    "b78267138a70af21658d1c2ea93a82240e72959296fa2593fd6176991d707a18": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAbR863LytWRp4+mKYoNY1lNhkyoS3gJcazbrINMHymcM=\n-----END PUBLIC KEY-----\n"
+  },
+  "feed": null
+}

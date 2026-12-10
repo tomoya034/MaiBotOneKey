@@ -1,8 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { normalizeQqAccount } from "../../shared/qq-account";
 import type { QqBackend, QqProtocol, RuntimePaths } from "../../shared/contracts";
 
@@ -34,19 +34,61 @@ function uniquePaths(paths: string[]): string[] {
   });
 }
 
+export function hasInstalledSnowLuma({ snowlumaRoot, bundledModulesRoot }: Pick<RuntimePaths, "snowlumaRoot" | "bundledModulesRoot">): boolean {
+  if (!snowlumaRoot) return false;
+  if (bundledModulesRoot) {
+    const fromBundle = relative(bundledModulesRoot, snowlumaRoot);
+    if (!isAbsolute(fromBundle) && fromBundle !== ".." && !fromBundle.startsWith(`..${sep}`)) return false;
+  }
+  try {
+    return statSync(join(snowlumaRoot, "index.mjs")).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function hasInstalledNapCat({ napcatRoot, bundledModulesRoot }: Pick<RuntimePaths, "napcatRoot" | "bundledModulesRoot">): boolean {
+  if (!napcatRoot) return false;
+  if (bundledModulesRoot) {
+    const fromBundle = relative(bundledModulesRoot, napcatRoot);
+    if (!isAbsolute(fromBundle) && fromBundle !== ".." && !fromBundle.startsWith(`..${sep}`)) return false;
+  }
+  const file = (name: string) => statSync(join(napcatRoot, name), { throwIfNoEntry: false })?.isFile() === true;
+  const directory = (name: string) => statSync(join(napcatRoot, name), { throwIfNoEntry: false })?.isDirectory() === true;
+  try {
+    if (file("NapCatWinBootMain.exe") && (directory("napcat") || directory("versions"))) return true;
+    if (file("index.js") && (process.platform !== "win32" || file("node.exe"))) return true;
+    return process.platform === "darwin" && file("napcat.mjs") && file("napcat-macos-launch.sh");
+  } catch {
+    return false;
+  }
+}
+
 /** Owns protocol configuration only. No MaiBot paths, plugin files, or runtime APIs. */
 export class ProtocolBackendManager {
-  constructor(private readonly paths: Pick<RuntimePaths, "userDataRoot" | "protocolSettingsRoot" | "napcatRoot" | "snowlumaRoot" | "bundledModulesRoot">) {}
+  constructor(private readonly paths: Pick<RuntimePaths, "userDataRoot" | "protocolSettingsRoot" | "napcatRoot" | "snowlumaRoot" | "bundledModulesRoot">, private readonly platform: NodeJS.Platform = process.platform) {}
+  hasInstalledSnowLuma(): boolean {
+    return hasInstalledSnowLuma(this.paths);
+  }
+
+  hasInstalledNapCat(): boolean {
+    return hasInstalledNapCat(this.paths);
+  }
+
+  assertAvailableBackend(backend: QqBackend): void {
+    if ((backend === "napcat" && this.hasInstalledNapCat()) || (backend === "snowluma" && this.hasInstalledSnowLuma())) return;
+    throw new Error(`当前实例没有可用的 ${backend === "napcat" ? "NapCat" : "SnowLuma"} 安装，仅支持继续使用已有客户端。`);
+  }
+
   getQqBackendSync(): QqBackend {
+    if (!this.hasInstalledSnowLuma()) return "napcat";
     try {
       const parsed = JSON.parse(readFileSync(this.qqBackendPath(), "utf8")) as { backend?: unknown };
-      return parsed.backend === "snowluma" ? "snowluma" : "napcat";
+      if (parsed.backend === "snowluma" || parsed.backend === "napcat") return parsed.backend;
     } catch {
-      return this.paths.bundledModulesRoot
-        && !existsSync(join(this.paths.bundledModulesRoot, "napcat"))
-        && existsSync(join(this.paths.bundledModulesRoot, "SnowLuma"))
-        ? "snowluma" : "napcat";
+      // Older installations may only have a saved message-platform account.
     }
+    return this.readMessagePlatformStore()?.backend ?? "napcat";
   }
 
   async readQqBackend(): Promise<QqBackend> {
@@ -60,7 +102,8 @@ export class ProtocolBackendManager {
     } catch {
       // Existing installations use their saved QQ backend.
     }
-    return this.getQqBackendSync();
+    const backend = this.getQqBackendSync();
+    return (backend === "napcat" ? this.hasInstalledNapCat() : this.hasInstalledSnowLuma()) ? backend : "official";
   }
 
   async saveQqProtocolSelection(protocol: QqProtocol): Promise<void> {
@@ -138,9 +181,19 @@ export class ProtocolBackendManager {
     return (await this.readNapcatWebsocketServer(qqAccount))?.token ?? "";
   }
 
+  private snowLumaOneBotConfigPath(qqAccount?: string): string {
+    const configRoot = join(this.paths.snowlumaRoot, "config");
+    const defaultPath = join(configRoot, "onebot.json");
+    if (!qqAccount) return defaultPath;
+    const accountPath = join(configRoot, `onebot_${qqAccount}.json`);
+    return qqAccount === this.getMessagePlatformQqAccount("snowluma") && !existsSync(accountPath) && existsSync(defaultPath)
+      ? defaultPath
+      : accountPath;
+  }
+
   async readSnowLumaWebsocketServer(qqAccount?: string): Promise<ProtocolConnection | undefined> {
     try {
-      const raw = await readFile(join(this.paths.snowlumaRoot, "config", qqAccount ? `onebot_${qqAccount}.json` : "onebot.json"), "utf8");
+      const raw = await readFile(this.snowLumaOneBotConfigPath(qqAccount), "utf8");
       const parsed = JSON.parse(raw) as {
         networks?: {
           wsServers?: Array<{ host?: string; port?: number; accessToken?: string }>;
@@ -181,10 +234,11 @@ export class ProtocolBackendManager {
     };
     const runtime = readConfig("runtime.json");
     const account = this.getMessagePlatformQqAccount("snowluma");
-    const accountFile = account ? `onebot_${account}.json` : "onebot.json";
-    const onebot = existsSync(join(this.paths.snowlumaRoot, "config", accountFile)) ? readConfig(accountFile) : readConfig("onebot.json");
+    const accountFile = this.snowLumaOneBotConfigPath(account);
+    const onebot = existsSync(accountFile) ? readConfig(basename(accountFile)) : {};
     const networks = onebot.networks as { wsServers?: Array<{ name?: string; port?: number }> } | undefined;
-    const server = Array.isArray(networks?.wsServers) ? networks.wsServers.find((item) => item?.name === "MaiBot Main") : undefined;
+    const servers = Array.isArray(networks?.wsServers) ? networks.wsServers : [];
+    const server = servers.find((item) => item?.name === "MaiBot Main") ?? servers[0];
     return { webui: asTcpPort(runtime.webuiPort, SNOWLUMA_WEBUI_PORT), onebot: asTcpPort(server?.port, SNOWLUMA_ONEBOT_PORT), error: errors[0] };
   }
 
@@ -454,7 +508,7 @@ export class ProtocolBackendManager {
   }
 
   private async findNapCatRuntimeConfigDirs(): Promise<string[]> {
-    if (process.platform !== "darwin") {
+    if (this.platform !== "darwin") {
       return [join(this.paths.napcatRoot, "napcat", "config")];
     }
 
@@ -466,7 +520,7 @@ export class ProtocolBackendManager {
   }
 
   private async findNapCatRuntimeConfigWriteDirs(): Promise<string[]> {
-    if (process.platform === "darwin") {
+    if (this.platform === "darwin") {
       return [this.macNapCatRuntimeConfigDir()];
     }
 
@@ -493,6 +547,7 @@ export class ProtocolBackendManager {
   }
 
   async setQqBackend(backend: QqBackend, prepare: () => Promise<unknown> = async () => {}): Promise<void> {
+    this.assertAvailableBackend(backend);
     const statePath = this.qqBackendPath();
     const previous = await readFile(statePath, "utf8").catch((error) => {
       if (error.code !== "ENOENT") throw error;
@@ -502,7 +557,12 @@ export class ProtocolBackendManager {
       await this.selectBackend(backend);
       await prepare();
       const account = this.getMessagePlatformQqAccount(backend);
-      if (account) await this.configureAccount(account, backend);
+      const hasConnection = backend === "snowluma"
+        ? Boolean(account && existsSync(this.snowLumaOneBotConfigPath(account)))
+        : Boolean(account && await this.readNapcatWebsocketServer(account));
+      if (account && !hasConnection) {
+        await this.configureAccount(account, backend);
+      }
     } catch (error) {
       if (previous === undefined) await rm(statePath, { force: true });
       else await writeFile(statePath, previous, "utf8");
@@ -511,6 +571,7 @@ export class ProtocolBackendManager {
   }
 
   async configureAccount(account: string, backend: QqBackend, token?: string): Promise<string[]> {
+    this.assertAvailableBackend(backend);
     const normalized = normalizeQqAccount(account);
     if (!normalized) throw new Error("QQ 号必须是纯数字且不能为 0");
     if (backend !== "napcat" && backend !== "snowluma") throw new Error("不支持的 QQ 协议端");
@@ -520,12 +581,21 @@ export class ProtocolBackendManager {
     const saved = this.readQqBackendConnections()[backend];
     const port = existing?.port ?? saved?.port ?? (backend === "snowluma" ? SNOWLUMA_ONEBOT_PORT : NAPCAT_ONEBOT_PORT);
     const resolvedToken = token ?? existing?.token ?? saved?.token ?? randomBytes(24).toString("base64url");
-    if (backend === "snowluma") await this.createSnowLumaConfigs(normalized, resolvedToken, port);
-    else { await this.createNapCatConfigs(normalized, resolvedToken, port); await this.ensureNapCatWebUiConfig(); }
+    if (backend === "snowluma") {
+      if (!existsSync(this.snowLumaOneBotConfigPath(normalized)) || (token !== undefined && token !== existing?.token)) {
+        await this.createSnowLumaConfigs(normalized, resolvedToken, port);
+      }
+    }
+    else {
+      if (!existing || (token !== undefined && token !== existing.token)) {
+        await this.createNapCatConfigs(normalized, resolvedToken, port);
+      }
+      await this.ensureNapCatWebUiConfig();
+    }
     await this.markMessagePlatformConfigured(backend, normalized, true);
     await this.selectBackend(backend);
     return backend === "snowluma"
-      ? [join(this.paths.snowlumaRoot, "config", `onebot_${normalized}.json`)]
+      ? [this.snowLumaOneBotConfigPath(normalized)]
       : (await this.findNapCatRuntimeConfigWriteDirs()).map((dir) => join(dir, `onebot11_${normalized}.json`));
   }
 
@@ -538,6 +608,7 @@ export class ProtocolBackendManager {
   }
 
   async saveQqBackendAccount(backend: QqBackend, account: string): Promise<void> {
+    this.assertAvailableBackend(backend);
     const normalized = normalizeQqAccount(account);
     if (!normalized) throw new Error("请输入正确的 QQ 号");
     if (backend !== "napcat" && backend !== "snowluma") throw new Error("不支持的 QQ 协议端");

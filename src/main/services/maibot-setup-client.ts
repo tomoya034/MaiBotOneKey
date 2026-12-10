@@ -1,5 +1,5 @@
 import type { MaiBotSetupStatus } from "../../shared/contracts";
-import { webuiSessionCookie } from "./local-chat-adapter";
+import { webuiSessionCookie } from "./webui-session";
 
 /** Read the Core's persisted setup state, not page navigation or port availability. */
 export async function readMaiBotSetupStatus(

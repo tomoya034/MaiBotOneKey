@@ -1,4 +1,4 @@
-import { readdir, rm } from "node:fs/promises";
+import { readdir, rm, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { RuntimePaths } from "../../shared/contracts";
 
@@ -47,7 +47,9 @@ export async function cleanupLauncherUpdateDownloads(paths: RuntimePaths): Promi
   );
 
   if (failed.length === 0) {
-    await rm(updatesRoot, { recursive: true, force: true }).catch(() => undefined);
+    // Only retire the empty container. Another download may have arrived
+    // after readdir; recursively deleting the root would remove that new file.
+    await rmdir(updatesRoot).catch(() => undefined);
   }
 
   return { removed: removed.sort(), failed: failed.sort((a, b) => a.name.localeCompare(b.name)) };

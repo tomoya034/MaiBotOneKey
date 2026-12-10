@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "component": "cpython-seed",
+  "version": "3.13.18",
+  "build": "20261026",
+  "platform": "darwin",
+  "arch": "arm64",
+  "candidateMinimumOS": "14.0",
+  "testedOS": ["27.2"],
+  "source": "https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.13.18%2B20261026-aarch64-apple-darwin-install_only_stripped.tar.gz",
+  "sha256": "8392b6ea51d94391befb2c31ebe75463f045d0b69dfcf5e1bb3234e1f5fa3405",
+  "executable": "bin/python3.13",
+  "license": "Python-2.0 and bundled third-party licenses (preserved in distribution)",
+  "signature": "ad-hoc alpha; no Developer ID or notarization claim",
+  "expectedTeamId": null,
+  "entitlementProfile": "alpha-ad-hoc/no-hardened-runtime",
+  "nativeInventory": "python/.onekey-runtime-manifest.json#nativeLibraries",
+  "owner": "launcher ships immutable seed; each deployment owns its external copy",
+  "bootstrap": {
+    "package": "packaging",
+    "version": "26.3",
+    "source": "https://files.pythonhosted.org/packages/63/34/ba1c580383c9eada3711951fef0795c80b829a078d72188184bcab9dd527/packaging-26.3-py3-none-any.whl",
+    "sha256": "d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c",
+    "license": "Apache-2.0 OR BSD-2-Clause"
+  }
+}

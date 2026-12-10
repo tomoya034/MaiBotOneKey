@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { assertSourceCheckout, parseDevLaunchOptions } from "../dev/dev-launch-options";
@@ -15,7 +15,7 @@ import { ModuleUpdater } from "../../src/main/services/module-updater";
 const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
 async function sourceFixture() {
-  const root = await mkdtemp(join(tmpdir(), "maibot-source-")); roots.push(root);
+  const root = await realpath(await mkdtemp(join(tmpdir(), "maibot-source-"))); roots.push(root);
   await mkdir(join(root, "src")); await writeFile(join(root, "bot.py"), "source entry"); await writeFile(join(root, "pyproject.toml"), '[project]\nname="MaiBot"\nversion="1.3.8"\n');
   return root;
 }

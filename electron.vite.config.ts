@@ -34,6 +34,9 @@ export default defineConfig({
   },
   renderer: {
     root: "src/renderer",
+    build: {
+      license: { fileName: "third-party-licenses.md" },
+    },
     server: {
       host: "127.0.0.1",
       port: 5173,

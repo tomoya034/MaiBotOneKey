@@ -1,10 +1,21 @@
 import { expect, test } from "bun:test";
-import { canRestartDependencyDownload, initializationStatus } from "../../src/renderer/src/lib/initialization-status";
-import type { MaiBotModuleUpdateProgress, ServiceDescriptor } from "../../src/shared/contracts";
+import { canAutoStartInitialization, canRetryInitialization, canRestartDependencyDownload, initializationStatus, startupDownloadProgress } from "../../src/renderer/src/lib/initialization-status";
+import type { LogEntry, MaiBotModuleUpdateProgress, ServiceDescriptor } from "../../src/shared/contracts";
 
 function progress(phase: MaiBotModuleUpdateProgress["phase"], label: string, percent: number): MaiBotModuleUpdateProgress {
   return { phase, label, percent, updatedAt: Date.now() };
 }
+
+test("failed launcher auto-start cannot trigger a second wizard install without explicit retry", () => {
+ expect(canAutoStartInitialization(undefined)).toBe(true);
+ expect(canAutoStartInitialization({status:"stopped"} as ServiceDescriptor)).toBe(true);
+ for (const status of ["error","starting","running","stopping"] as const)
+  expect(canAutoStartInitialization({status} as ServiceDescriptor)).toBe(false);
+ expect(canRetryInitialization({status:"error"} as ServiceDescriptor,false,false)).toBe(true);
+ expect(canRetryInitialization({status:"error"} as ServiceDescriptor,false,true)).toBe(false);
+ expect(canRetryInitialization({status:"stopped"} as ServiceDescriptor,true,false)).toBe(true);
+ expect(canRetryInitialization({status:"running"} as ServiceDescriptor,true,false)).toBe(false);
+});
 
 test("initialization displays preparation stages even before the service starts", () => {
   const core = initializationStatus(undefined, true, progress("installing", "正在安装 MaiBot", 30));
@@ -26,9 +37,16 @@ test("completed installation does not claim that WebUI is ready", () => {
 
 test("service errors and actual startup details take precedence over stale installation text", () => {
   const old = progress("installing", "正在安装 MaiBot", 30);
-  expect(initializationStatus({ status: "error", error: "启动失败" } as ServiceDescriptor, true, old).detail).toBe("启动失败");
+  expect(initializationStatus({ status: "error", error: "启动失败" } as ServiceDescriptor, false, old).detail).toBe("启动失败");
+  expect(initializationStatus({ status: "error", error: "上次启动失败" } as ServiceDescriptor, true, old).detail).toBe("正在安装 MaiBot");
   expect(initializationStatus({ status: "starting", detail: "正在检查依赖" } as ServiceDescriptor, true).detail).toBe("正在检查依赖");
   expect(initializationStatus(undefined, false, old).progress).toBe(0);
+});
+
+test("first-install failure preserves actionable summary without dumping underlying pip output", () => {
+ const detail = initializationStatus({ status: "error", error: "安装未完成。\n原因：连接失败。\n\n技术详情：pip traceback" } as ServiceDescriptor, false).detail;
+ expect(detail).toContain("原因：连接失败");
+ expect(detail).not.toContain("traceback");
 });
 
 test("restart download disappears before Core startup even while service remains starting", () => {
@@ -43,4 +61,30 @@ test("restart download disappears before Core startup even while service remains
   for (const status of ["stopped", "running", "error"] as const) {
     expect(canRestartDependencyDownload({ status } as ServiceDescriptor, progress("installing", "旧安装进度", 30))).toBe(false);
   }
+});
+
+test("download progress follows the current file and survives a wait for pip output", () => {
+  const logs: LogEntry[] = [
+    "startup dependency upgrade: 下载进度 3.7 MB / 19.2 MB（19%）",
+    "依赖检查已 30 秒没有新输出，仍在等待 pip 响应。",
+    "MaiBot preparation:   Downloading second.whl",
+    "MaiBot preparation: 已下载 1.2 MB",
+    "MaiBot preparation: Installing collected packages: second",
+  ].map((message, timestamp) => ({ id: String(timestamp), source: "maibot", stream: "system", message, timestamp }));
+
+  expect(startupDownloadProgress(logs.slice(0, 2), 0)).toEqual({ percent: 19, label: "3.7 MB / 19.2 MB" });
+  expect(startupDownloadProgress(logs.slice(0, 2), 1)).toBeUndefined();
+  expect(startupDownloadProgress(logs.slice(0, 3), 0)).toEqual({ percent: null, label: "下载中" });
+  expect(startupDownloadProgress(logs.slice(0, 4), 0)).toEqual({ percent: null, label: "1.2 MB" });
+  expect(startupDownloadProgress(logs, 0)).toEqual({ percent: null, label: "安装中" });
+});
+
+test("dependency resolution stays busy between small downloads until completion", () => {
+  const messages = ["checking MaiBot dependencies", "Collecting first", "Downloading first.whl.metadata", "Using cached second.whl", "Collecting third", "Installing collected packages: first"];
+  const logs: LogEntry[] = messages.map((message, timestamp) => ({ id: String(timestamp), source: "maibot", stream: "system", message: `startup dependency upgrade: ${message}`, timestamp }));
+  for (let count = 1; count <= logs.length; count++) {
+    expect(startupDownloadProgress(logs.slice(0, count), 0)?.percent).toBeNull();
+  }
+  logs.push({ ...logs[0], timestamp: 10, message: "startup dependency upgrade completed: environment" });
+  expect(startupDownloadProgress(logs, 0)).toBeUndefined();
 });

@@ -55,3 +55,8 @@ test.skipIf(process.platform !== "win32")("a reused Windows PID does not keep an
   expect(isLockOwnerAlive({ pid: process.ppid, startedAt: 1 })).toBe(false);
   expect(isLockOwnerAlive({ pid: process.ppid, startedAt: Date.now() })).toBe(true);
 });
+
+test.skipIf(process.platform !== "darwin")("a reused macOS PID does not keep an old install or resource lock alive", () => {
+  expect(isLockOwnerAlive({pid:process.ppid,startedAt:1})).toBe(false);
+  expect(isLockOwnerAlive({pid:process.ppid,startedAt:Date.now()})).toBe(true);
+});

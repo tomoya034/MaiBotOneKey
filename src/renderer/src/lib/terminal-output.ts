@@ -26,6 +26,8 @@ export class TerminalOutput {
     return this.loading !== null || this.queued > 0;
   }
 
+  get replaying(): boolean { return this.loading !== null; }
+
   setSuspended(suspended: boolean): void {
     if (this.suspended === suspended) return;
     this.suspended = suspended;

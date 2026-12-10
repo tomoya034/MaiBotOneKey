@@ -1,0 +1,11 @@
+{
+  "version": "45.2.3",
+  "platform": "darwin",
+  "arch": "arm64",
+  "source": "https://github.com/electron/electron/releases/download/v45.2.3/electron-v45.2.3-darwin-arm64.zip",
+  "sha256": "4d7c429064087a47b855d9bd06c76ead4819b7f02b385de232d4a5c37ecef55f",
+  "checksums": "https://github.com/electron/electron/releases/download/v45.2.3/SHASUMS256.txt",
+  "release": "https://releases.electronjs.org/release/v45.2.3",
+  "reviewedOn": "2026-11-09",
+  "scope": "Mac build runtime only. Windows keeps its upstream package and native payload. Formal signing and native regression are separate gates."
+}

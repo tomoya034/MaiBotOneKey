@@ -6,6 +6,7 @@ export class ModuleUpdater {
   private deploymentManager?: MaiBotDeploymentManager;
   constructor(private readonly paths: RuntimePaths) {}
   setDeploymentManager(manager: MaiBotDeploymentManager): void { this.deploymentManager = manager; }
+  cancelMaiBotUpdate(): boolean { return this.deploymentManager?.cancel() ?? false; }
   isPackageMode(): boolean { return this.deploymentManager?.isPackageMode() ?? false; }
   async listMaiBotPackageVersions() {
     if (!this.deploymentManager) throw new Error("MaiBot 部署管理器未初始化");
@@ -15,9 +16,10 @@ export class ModuleUpdater {
     const packages = await this.listMaiBotPackageVersions();
     return packages.versions.map((item) => ({ name: item.version, isPrerelease: item.isPrerelease }));
   }
-  async rollbackMaiBot(): Promise<void> {
+  async confirmActivation(): Promise<void> { await this.deploymentManager?.confirmActivation(); }
+  async rollbackMaiBot(reason?: string): Promise<void> {
     if (!this.deploymentManager) throw new Error("MaiBot 部署管理器未初始化");
-    await this.deploymentManager.rollback();
+    await this.deploymentManager.rollback(reason);
   }
   async updateMaiBot(target?: ModuleUpdateTarget, onProgress?: (progress: MaiBotModuleUpdateProgress) => void): Promise<ModuleUpdateResult> {
     if (this.paths.maibotDevMode === "source") throw new Error("源码调试模式请在源码仓库中修改或更新代码；测试包版本请使用 bun run dev:pypi");
@@ -26,6 +28,6 @@ export class ModuleUpdater {
       throw new Error("Core 已停止支持 Git 升级，请选择 PyPI 包版本；旧源码实例可迁移到 PyPI");
     }
     if (!this.deploymentManager) throw new Error("MaiBot 部署管理器未初始化");
-    return this.deploymentManager.install(target.name.trim(), onProgress);
+    return this.deploymentManager.install(target.name.trim(), onProgress, process.platform === "darwin");
   }
 }

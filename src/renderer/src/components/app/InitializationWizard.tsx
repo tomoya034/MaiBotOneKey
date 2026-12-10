@@ -1,10 +1,12 @@
+import { SelectMenu } from "@/components/ui/select-menu";
 import { startupLogs } from "@/lib/startup-logs";
 import { getDesktopSnapshot } from "@/lib/desktop-api";
 import { watchSetupCompletion } from "@/lib/setup-completion";
-import { canRestartDependencyDownload, initializationStatus } from "@/lib/initialization-status";
+import { canAutoStartInitialization, canRetryInitialization, canRestartDependencyDownload, initializationStatus, startupDownloadProgress } from "@/lib/initialization-status";
 import {
   Loader2,
   RotateCcw,
+  X,
 } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
@@ -24,6 +26,7 @@ interface InitializationWizardProps {
   onSnapshot: (snapshot: DesktopSnapshot) => void;
   onOpenTab: (tab: string) => void;
   onPreparingChange: (preparing: boolean) => void;
+  onRecoveryAvailableChange: (available: boolean) => void;
   webuiState: "loading" | "ready" | "error";
   onReloadWebui: () => void;
 }
@@ -69,6 +72,7 @@ export function InitializationWizard({
   onSnapshot,
   onOpenTab,
   onPreparingChange,
+  onRecoveryAvailableChange,
   webuiState,
   onReloadWebui,
 }: InitializationWizardProps): React.JSX.Element | null {
@@ -81,11 +85,14 @@ export function InitializationWizard({
   );
   const [sourceSaving, setSourceSaving] = useState(false);
   const [downloadRestarting, setDownloadRestarting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelled, setCancelled] = useState(false);
   const [step, setStep] = useState<WizardStep>("core");
   const [statusEllipsis, setStatusEllipsis] = useState("");
   const autoStartRequested = useRef(false);
   const autoStartTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const startupRunId = useRef(0);
+  const startupLogStartedAt = useRef(0);
   const handingOff = useRef(false);
   const agreementPending = !snapshot.startupAgreement.isDismissed;
   const service = maibotServiceFrom(snapshot);
@@ -96,11 +103,16 @@ export function InitializationWizard({
   const running = service?.status === "running";
   const ready = running && service?.health === "ready";
   const starting = service?.status === "starting";
+  const canCancel = (starting || busy) && !running;
+  const canRetry = canRetryInitialization(service, Boolean(error) || cancelled, busy);
   const statusAnimating = busy || starting || (running && (!ready || webuiState === "loading"));
   const open = !agreementPending && !seen;
   const status = ready && webuiState !== "ready"
     ? { progress: 96, detail: "正在加载 MaiBot 首页" }
     : initializationStatus(service, busy, preparation);
+  const download = !running && !error && !cancelled && service?.status !== "error" && (busy || starting)
+    ? startupDownloadProgress(logs, startupLogStartedAt.current)
+    : undefined;
   const restartDownloadVisible = step === "core" && canRestartDependencyDownload(service, preparation);
 
   useEffect(() => {
@@ -166,9 +178,11 @@ export function InitializationWizard({
     }) => {
       const runId = startupRunId.current + 1;
       startupRunId.current = runId;
+      startupLogStartedAt.current = Date.now();
       setBusy(true);
       setPreparation(null);
       setError(null);
+      setCancelled(false);
       try {
         if (repairFirst) {
           await window.maibotDesktop?.init.repair();
@@ -199,7 +213,7 @@ export function InitializationWizard({
     await runMaiCoreStartup({
       repairFirst: true,
       startService: async () => {
-        await window.maibotDesktop?.services.start("maibot");
+        await window.maibotDesktop?.services.prepareMaiBotWebui();
       },
     });
   }, [runMaiCoreStartup]);
@@ -274,6 +288,7 @@ export function InitializationWizard({
       !open ||
       step !== "core" ||
       !pythonDeps ||
+      !canAutoStartInitialization(service) ||
       autoStartRequested.current ||
       busy ||
       starting ||
@@ -293,12 +308,31 @@ export function InitializationWizard({
         autoStartTimer.current = null;
       }
     };
-  }, [busy, open, pythonDeps, running, startMaiCore, starting, step]);
+  }, [busy, open, pythonDeps, running, service?.status, startMaiCore, starting, step]);
 
   const retry = useCallback(() => {
     autoStartRequested.current = true;
     void startMaiCore();
   }, [startMaiCore]);
+
+  const cancelStartup = useCallback(async () => {
+    autoStartRequested.current = true;
+    if (autoStartTimer.current) clearTimeout(autoStartTimer.current);
+    startupRunId.current++;
+    setCancelling(true);
+    setError(null);
+    try {
+      await window.maibotDesktop?.services.stop("maibot");
+      setBusy(false);
+      setPreparation(null);
+      setCancelled(true);
+      await refreshSnapshot();
+    } catch (nextError) {
+      setError(messageFromError(nextError));
+    } finally {
+      setCancelling(false);
+    }
+  }, [refreshSnapshot]);
 
   useEffect(() => {
     if (!open || step !== "core" || !ready || webuiState !== "ready" || handingOff.current) return;
@@ -330,67 +364,48 @@ export function InitializationWizard({
     onPreparingChange(!seen && step === "core");
   }, [onPreparingChange, seen, step]);
 
+  useLayoutEffect(() => {
+    onRecoveryAvailableChange(open && step === "core" && canRetry);
+  }, [canRetry, onRecoveryAvailableChange, open, step]);
+
   // MaiBot owns its setup UI; no host overlay or duplicate completion button.
   if (!open || step === "webui") return null;
 
   const sourceSelector = (
-                  <select
-                    aria-label="Python 依赖源"
-                    className="h-8 w-24 max-w-[8rem] shrink-0 rounded-md border border-input bg-background px-2 text-xs font-normal outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
-                    disabled={
-                      !pythonDeps ||
-                      sourceSaving ||
-                      downloadRestarting ||
-                      running
-                    }
-                    onChange={(event) =>
-                      void saveDependencySource(
-                        event.target.value as PythonPackageSourcePreset,
-                      )
-                    }
-                    value={pythonDeps?.sourcePreset ?? "tuna"}
-                  >
-                    {(
-                      pythonDeps?.sourceOptions ?? [
-                        {
-                          preset: "tuna",
-                          label: "清华源",
-                          url: "https://pypi.tuna.tsinghua.edu.cn/simple",
-                        },
-                        {
-                          preset: "pypi",
-                          label: "官方 PyPI",
-                          url: "https://pypi.org/simple",
-                        },
-                        {
-                          preset: "aliyun",
-                          label: "阿里源",
-                          url: "https://mirrors.aliyun.com/pypi/simple",
-                        },
-                      ]
-                    ).map((option) => (
-                      <option key={option.preset} value={option.preset}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
+    <SelectMenu
+      aria-label="Python 依赖源"
+      className="h-8 w-24 max-w-full shrink-0 text-xs"
+      disabled={!pythonDeps || sourceSaving || downloadRestarting || running}
+      onValueChange={(preset) => void saveDependencySource(preset)}
+      options={(pythonDeps?.sourceOptions ?? [
+        { preset: "tuna", label: "清华源" },
+        { preset: "pypi", label: "官方 PyPI" },
+        { preset: "aliyun", label: "阿里源" },
+      ]).map(({ preset, label }) => ({ value: preset, label }))}
+      value={pythonDeps?.sourcePreset ?? "tuna"}
+    />
   );
 
   return (
     <InitializationPage
-      status={`${status.detail}${statusAnimating ? statusEllipsis : ""}`}
+      status={cancelled && !starting && !running ? "已取消准备，可稍后重试" : `${status.detail}${statusAnimating ? statusEllipsis : ""}`}
       progress={status.progress}
+      download={download}
       active={statusAnimating}
-      error={error || (ready && webuiState === "error" ? "MaiBot 首页加载失败，请重新加载。" : service?.status === "error" ? service.error || service.detail || "MaiBot 启动失败" : null)}
+      error={error || (ready && webuiState === "error" ? "MaiBot 首页加载失败，请重新加载。"
+        : !busy && service?.status === "error" ? service.error || service.detail || "MaiBot 启动失败" : null)}
       sourceSelector={sourceSelector}
       logs={logs}
-      actions={restartDownloadVisible || (error && !busy && !starting) || (ready && webuiState === "error") ? <>
+      actions={canCancel || canRetry || restartDownloadVisible || (ready && webuiState === "error") ? <>
+        {canCancel ? <Button disabled={cancelling} onClick={() => void cancelStartup()} size="sm" variant="outline">
+          {cancelling ? <Loader2 className="animate-spin" /> : <X />}{cancelling ? "正在取消" : "取消准备"}
+        </Button> : null}
         {ready && webuiState === "error" ? <Button onClick={onReloadWebui} size="sm"><RotateCcw />重新加载首页</Button> : null}
         {restartDownloadVisible ? <Button disabled={!pythonDeps || sourceSaving || downloadRestarting} onClick={() => void restartDependencyDownload()} size="sm" variant="outline">
           {downloadRestarting ? <Loader2 className="animate-spin" /> : <RotateCcw />}
           {downloadRestarting ? "正在重新下载" : "重新开始下载"}
         </Button> : null}
-        {error && !busy && !starting ? <Button onClick={retry} size="sm"><RotateCcw />重试</Button> : null}
+        {canRetry ? <Button onClick={retry} size="sm"><RotateCcw />重试</Button> : null}
       </> : undefined}
     />
   );

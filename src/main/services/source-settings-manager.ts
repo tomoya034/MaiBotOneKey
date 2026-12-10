@@ -26,6 +26,7 @@ const DEFAULT_SOURCE_SETTINGS: SourceSettings = {
 };
 
 export class SourceSettingsManager {
+  get officialPythonOnly(): boolean { return false; }
   private readonly settingsPath: string;
 
   constructor(paths: RuntimePaths) {

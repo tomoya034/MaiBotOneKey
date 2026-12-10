@@ -1,5 +1,8 @@
+import { assertTrustedRenderer, externalHttpUrl } from "../security-policy";
+import { setNativeFullscreen, WindowOperationQueue } from "../native-fullscreen";
 import {
   app,
+  autoUpdater,
   BrowserWindow,
   dialog,
   ipcMain,
@@ -8,8 +11,20 @@ import {
   shell,
 } from "electron";
 import { spawn } from "node:child_process";
+import { componentPolicy, UnsupportedPlatformFeatureError } from "../services/component-policy";
+import { assertMacUpdatePath, MacCompatibilityPolicy } from "../services/macos-compatibility-policy";
+import { maiBotUpdateErrorSummary } from "../../shared/maibot-update-error";
+import { createLiveCoreVerifier, verifyLiveCore } from "../services/macos-live-health";
+import { createLiveWorkspaceVerifier } from "../services/macos-live-workspace-health";
+import { workspaceDeployment } from "../services/macos-runtime-layout";
+import { checkMacWorkspace } from "../services/macos-workspace-update";
+import { completeMacActivation, macActivationBots, macActivationProgress, type MacActivationWorkspace } from "../services/macos-activation";
+import { readActiveWorkspaceBots } from "../services/macos-workspace-layout";
+import { persistenceProblem } from "../services/deployment-recovery";
 import { InstanceRegistry } from "../services/instance-registry";
-import { INSTANCE_RELAUNCH_ARG } from "../services/development-instances";
+import { MacDataImport } from "../services/macos-data-import";
+import { instanceRelaunchOptions } from "../services/instance-relaunch";
+import { repairCorePortConflicts } from "../services/core-listener-ports";
 import { DEV_RESTART_FILE_ENV } from "../../shared/development-restart";
 import type { InstanceCreateRequest } from "../../shared/contracts";
 import { once } from "node:events";
@@ -19,7 +34,7 @@ import { resolveMaiBotUpdateTarget } from "../../shared/maibot-update-target";
 import { isWindowsLongPathError } from "../../shared/windows-long-path";
 import { enableWindowsLongPaths, windowsLongPathsEnabled } from "../services/windows-long-path";
 import { readSnowLumaVersion } from "../services/snowluma-version";
-import { LauncherAutoStart, readOpenAtLogin, saveOpenAtLogin } from "../services/launcher-startup";
+import { LauncherAutoStart, LauncherStartupCoordinator, readOpenAtLogin, saveOpenAtLogin } from "../services/launcher-startup";
 import { createWriteStream, existsSync, writeFileSync, type WriteStream } from "node:fs";
 import {
   mkdir,
@@ -49,10 +64,6 @@ import type {
   LauncherUpdateInfo,
   LauncherResetResult,
   LogEntry,
-  LocalChatConnectionState,
-  LocalChatConnectRequest,
-  LocalChatMessageEvent,
-  LocalChatSendRequest,
   MaiBotBackupExportResult,
   MaiBotBackupImportResult,
   MaiBotBackupProgress,
@@ -78,7 +89,6 @@ import type {
   PythonPackageVersionList,
   QqBackend,
   QqAccountSetupRequest,
-  QqComponentUpgradeResult,
   RuntimePaths,
   RuntimeResourcePathChangeResult,
   RuntimeResourcePathKey,
@@ -89,7 +99,6 @@ import type {
   ServiceDescriptor,
   ServiceId,
   ServiceStartupSettings,
-  SnowLumaResetResult,
   SourceSettings,
   SourceSettingsUpdate,
   SystemPerformanceSnapshot,
@@ -100,17 +109,18 @@ import type {
   WindowState,
 } from "../../shared/contracts";
 import { InitManager } from "../services/init-manager";
-import { readMaiBotDeployment } from "../services/maibot-deployment-state";
+import { activePythonEnvironmentRoot, readMaiBotDeployment } from "../services/maibot-deployment-state";
 import type { AppIconManager } from "../services/app-icon-manager";
 import { LogStore } from "../services/log-store";
-import { LocalChatAdapter } from "../services/local-chat-adapter";
+import { createWebuiSessionSync } from "../services/webui-session";
 import { LauncherUiSettingsManager } from "../services/launcher-ui-settings-manager";
 import { getLauncherUpdateDownloadRoot } from "../services/launcher-update-cleanup";
+import { inspectMacUpdateIdentity, MacLauncherUpdater } from "../services/macos-launcher-update";
 import { ModuleUpdater } from "../services/module-updater";
 import { NetworkProxyManager } from "../services/network-proxy-manager";
 import { PythonDependencyManager } from "../services/python-dependency-manager";
 import { ResourceLocationManager } from "../services/resource-location-manager";
-import { ServiceManager } from "../services/service-manager";
+import { ServiceManager, type MaiBotHostRunState } from "../services/service-manager";
 import { defaultServiceStartupSettings } from "../services/service-startup-defaults";
 import { SourceSettingsManager } from "../services/source-settings-manager";
 import {
@@ -217,7 +227,10 @@ interface RegisterAppIpcOptions {
   applyAppIcon: () => void;
   getMainWindow: () => BrowserWindow | null;
   requestQuit: () => void;
+  requestQuitForLauncherUpdate: () => void;
   showMainWindow: () => void;
+  rendererUrl: string;
+  isQuitting: () => boolean;
 }
 
 interface WindowResizeState {
@@ -228,8 +241,14 @@ interface WindowResizeState {
 }
 
 export interface RegisteredAppIpcDisposables {
-  localChatAdapter: LocalChatAdapter;
   dispose: () => void;
+  toggleFullscreen: () => Promise<WindowState>;
+  leaveFullscreen: () => Promise<WindowState>;
+  toggleMaximize: () => Promise<WindowState>;
+  normalWindowBounds: () => Electron.Rectangle | undefined;
+  cancelBackupOperation: () => void;
+  cancelUpdateForQuit: () => void;
+  importCompatibilityPolicy: () => Promise<void>;
 }
 
 function readWindowState(
@@ -245,7 +264,7 @@ function readWindowState(
   }
 
   return {
-    isMaximized: isShellMaximized || isWindowVisuallyMaximized(window),
+    isMaximized: !window.isFullScreen() && (isShellMaximized || isWindowVisuallyMaximized(window)),
     isFullScreen: window.isFullScreen(),
     isFocused: window.isFocused(),
   };
@@ -1244,9 +1263,20 @@ export function registerAppIpc({
   appIconManager,
   applyAppIcon,
   getMainWindow,
+  rendererUrl,
+  isQuitting,
   requestQuit,
+  requestQuitForLauncherUpdate,
   showMainWindow,
 }: RegisterAppIpcOptions): RegisteredAppIpcDisposables {
+  const macLauncherUpdater = process.platform === "darwin" ? new MacLauncherUpdater({
+    identity: signal => inspectMacUpdateIdentity(paths.appBundleRoot, app.getVersion(), signal),
+    fetch, native: autoUpdater, cacheRoot: getLauncherUpdateDownloadRoot(paths),
+  }) : undefined;
+  const handle: typeof ipcMain.handle = (channel, listener) => ipcMain.handle(channel, (event, ...args) => {
+    assertTrustedRenderer(event, getMainWindow(), rendererUrl);
+    return listener(event, ...args);
+  });
   let remoteModuleVersionsCache: ModuleRuntimeVersions = {};
   let remoteAppVersionCache: Pick<
     DesktopSnapshot,
@@ -1258,6 +1288,8 @@ export function registerAppIpc({
   let miniMode = false;
   let miniRestoreBounds: Electron.Rectangle | null = null;
   let miniRestoreMaximized = false;
+  let miniRestoreFullscreen = false;
+  const windowOperations = new WindowOperationQueue();
   let shellMaximized = false;
   let shellRestoreBounds: Electron.Rectangle | null = null;
   let resizeState: WindowResizeState | null = null;
@@ -1266,6 +1298,7 @@ export function registerAppIpc({
     MAIBOT_UPDATE_SELECTION_FILE,
   );
   let maiBotBackupAbortController: AbortController | null = null;
+  const coreImport = new MacDataImport(paths);
 
   const readManagedWindowState = (window: BrowserWindow | null): WindowState =>
     ({
@@ -1280,11 +1313,12 @@ export function registerAppIpc({
   };
 
   const restoreNormalWindowChrome = (window: BrowserWindow): void => {
-    window.setResizable(false);
+    window.setResizable(process.platform === "darwin" && !miniMode);
     window.setMaximizable(true);
+    const workArea = process.platform === "darwin" ? getWindowWorkAreaBounds(window) : undefined;
     window.setMinimumSize(
-      miniMode ? 1 : NORMAL_MINIMUM_SIZE.width,
-      miniMode ? 1 : NORMAL_MINIMUM_SIZE.height,
+      miniMode ? 1 : Math.min(NORMAL_MINIMUM_SIZE.width, workArea?.width ?? NORMAL_MINIMUM_SIZE.width),
+      miniMode ? 1 : Math.min(NORMAL_MINIMUM_SIZE.height, workArea?.height ?? NORMAL_MINIMUM_SIZE.height),
     );
   };
 
@@ -1468,17 +1502,22 @@ export function registerAppIpc({
     return sendWindowState(getMainWindow());
   };
 
-  const applyMiniMode = (enabled: boolean): WindowState => {
+  const applyMiniMode = async (enabled: boolean, restoreFullscreen = true): Promise<WindowState> => {
     const window = getMainWindow();
+    if (isQuitting()) return readManagedWindowState(window);
     if (!window || window.isDestroyed()) return readManagedWindowState(window);
     if (miniMode === enabled) return sendWindowState(window);
     resizeState = null;
     if (enabled) {
       miniRestoreMaximized = isShellWindowMaximized(window);
-      miniRestoreBounds = miniRestoreMaximized ? getShellRestoreBounds(window) : window.getBounds();
+      miniRestoreFullscreen = process.platform === "darwin" && window.isFullScreen();
+      miniRestoreBounds = miniRestoreMaximized ? getShellRestoreBounds(window) : miniRestoreFullscreen ? window.getNormalBounds() : window.getBounds();
       shellMaximized = false;
       shellRestoreBounds = null;
-      if (window.isFullScreen()) window.setFullScreen(false);
+      if (window.isFullScreen()) {
+        if (process.platform === "darwin") await setNativeFullscreen(window, false);
+        else window.setFullScreen(false);
+      }
       if (window.isMaximized()) window.unmaximize();
       miniMode = true;
       restoreNormalWindowChrome(window);
@@ -1488,12 +1527,41 @@ export function registerAppIpc({
       restoreNormalWindowChrome(window);
       window.setBounds(clampNormalBounds(miniRestoreBounds ?? fallbackNormalBounds(window)));
       if (miniRestoreMaximized) maximizeShellWindow(window);
+      if (miniRestoreFullscreen && restoreFullscreen) await setNativeFullscreen(window, true);
       miniRestoreBounds = null;
       miniRestoreMaximized = false;
+      miniRestoreFullscreen = false;
     }
     window.show();
     return sendWindowState(window);
   };
+
+  const toggleFullscreen = (): Promise<WindowState> => windowOperations.run(async () => {
+    const window = getMainWindow();
+    if (isQuitting()) return readManagedWindowState(window);
+    if (!window || window.isDestroyed()) return readManagedWindowState(window);
+    if (miniMode) {
+      await applyMiniMode(false, false);
+      await setNativeFullscreen(window, true);
+    } else {
+      restoreNormalWindowChrome(window);
+      await setNativeFullscreen(window, !window.isFullScreen());
+    }
+    return sendWindowState(window);
+  });
+  const leaveFullscreen = (): Promise<WindowState> => windowOperations.run(async () => {
+    const window = getMainWindow();
+    if (window && !window.isDestroyed() && window.isFullScreen()) await setNativeFullscreen(window, false);
+    return sendWindowState(window);
+  });
+  const toggleMaximize = (): Promise<WindowState> => windowOperations.run(async () => {
+    const window = getMainWindow();
+    if (isQuitting()) return readManagedWindowState(window);
+    if (!window || window.isDestroyed()) return readManagedWindowState(window);
+    if (miniMode) return applyMiniMode(false);
+    if (process.platform === "darwin" && window.isFullScreen()) await setNativeFullscreen(window, false);
+    return isShellWindowMaximized(window) ? restoreShellWindow(window) : maximizeShellWindow(window);
+  });
 
   const readLocalModuleVersions = async (): Promise<ModuleRuntimeVersions> => {
     const versions: ModuleRuntimeVersions = {};
@@ -1505,7 +1573,7 @@ export function registerAppIpc({
 
     const deployment = readMaiBotDeployment(maibotRoot);
     versions.maibotDeploymentMode = moduleUpdater.isPackageMode() ? "pypi" : "source";
-    versions.maibotCanRollback = Boolean(deployment?.previous && deployment.snapshot);
+    versions.maibotCanRollback = Boolean(deployment?.previous && (deployment.snapshot || deployment.updateTransaction));
 
     const pyprojectVersion = await readPyprojectVersion(
       join(maibotRoot, "pyproject.toml"),
@@ -1561,6 +1629,11 @@ export function registerAppIpc({
     Pick<DesktopSnapshot, "appLatestTag" | "appLatestSource">
   > => {
     try {
+      if (macLauncherUpdater) {
+        const update = await macLauncherUpdater.check();
+        return update ? { appLatestTag: update.latestTag, appLatestSource: update.source }
+          : {appLatestTag:app.getVersion(),appLatestSource:"私人 macOS Alpha / DMG 手动更新"};
+      }
       const update = await fetchLauncherUpdateInfo(app.getVersion());
       return { appLatestTag: update.latestTag, appLatestSource: update.source };
     } catch {
@@ -1574,6 +1647,15 @@ export function registerAppIpc({
   });
 
   const checkLauncherUpdate = async (): Promise<LauncherUpdateInternalInfo> => {
+    if (process.platform === "darwin" && componentPolicy().coreOnly) {
+      const update = await macLauncherUpdater?.check();
+      if (update) {
+        remoteAppVersionCache = { appLatestTag: update.latestTag, appLatestSource: update.source };
+        await broadcastSnapshot();
+        return update;
+      }
+      return {currentVersion:app.getVersion(),manualUpdateOnly:true,available:false,checkedAt:Date.now(),source:"macOS 测试版本；使用安装包手动更新",releaseName:"DMG 手动更新",releaseNotes:"此版本使用手动更新，尚未配置自动更新源。取得维护者提供且校验通过的新版 DMG 后，退出 OneKey，将新版拖到 Applications 替换 App，再从图示开启。Core、实例与聊天资料位于 Application Support，不随 App 替换重装。"};
+    }
     const update = await fetchLauncherUpdateInfo(app.getVersion());
     remoteAppVersionCache = update.latestTag
       ? {
@@ -1615,11 +1697,14 @@ export function registerAppIpc({
       throw error;
     }
   };
+  let updateInFlight = false;
   const handleRuntimeMutation: typeof ipcMain.handle = (channel, listener) => {
-    ipcMain.handle(channel, (event, ...args) => withLongPathRepair(() => resourceLocationManager.withRuntimeActivity(async () => listener(event, ...args))));
+    handle(channel, (event, ...args) => { if(updateInFlight) throw new Error("Core 更新／启动验证仍在进行，请稍后操作"); return withLongPathRepair(() => resourceLocationManager.withRuntimeActivity(async () => listener(event, ...args))); });
   };
+  let updateShutdownRequested = false;
+  let updateCancelRequested = false;
   const handleDeploymentMutation: typeof ipcMain.handle = (channel, listener) => {
-    ipcMain.handle(channel, (event, ...args) => withLongPathRepair(() => resourceLocationManager.withDeploymentOperation(async () => listener(event, ...args))));
+    handle(channel, (event, ...args) => { if(updateInFlight) throw new Error("Core 更新／启动验证仍在进行，请稍后操作"); return withLongPathRepair(() => resourceLocationManager.withDeploymentOperation(async () => listener(event, ...args))); });
   };
 
   const readStartupSettings = (): ServiceStartupSettings => ({
@@ -1635,18 +1720,57 @@ export function registerAppIpc({
     (error) => {
       logStore.append("desktop", "system", `自动启动服务失败: ${String(error)}`);
       showMainWindow();
-      dialog.showErrorBox("自动启动服务失败", error instanceof Error ? error.message : String(error));
-    });
-  const cancelAutoStart = (): void => autoStart.cancel();
+      const message = error instanceof Error ? error.message : String(error);
+      dialog.showErrorBox("自动启动服务失败", process.platform === "darwin" ? maiBotUpdateErrorSummary(message) : message);
+    }, process.platform === "darwin");
+  const startup = new LauncherStartupCoordinator(
+    autoStart,
+    () => serviceManager.detectMaiBotLaunchMode(),
+    async () => {
+      logStore.append("desktop", "system", "启动器就绪，自动启动 MaiBot 宿主");
+      await withLongPathRepair(() => resourceLocationManager.withRuntimeActivity(() => serviceManager.startMaiBotHost()));
+    },
+    (message) => logStore.append("desktop", "system", `MaiBot 宿主启动检查失败：${message}`),
+  );
+  const cancelAutoStart = (): void => startup.cancel();
   app.on("before-quit", cancelAutoStart);
 
+  const syncWebuiSession = createWebuiSessionSync(
+    () => session.fromPartition(MAIBOT_WEBVIEW_PARTITION),
+    async () => {
+      const endpoint=initManager.readMaiBotWebUiEndpointSync(),token=(await initManager.readMaiBotWebUiToken()).token;
+      if(workspaceDeployment(readMaiBotDeployment(paths.maibotRoot))) {
+        if(endpoint.fallbackUsed)throw new Error("宿主HTTP设置无效，未传送登入资料");
+        await serviceManager.assertMaiBotListenerOwned();
+        return {url:endpoint.url,token,cookie:await initManager.host.browserSessionCookie()};
+      }
+      return {url:endpoint.url,token};
+    });
+  let reportedSessionFailure = false;
   const buildSnapshot = async (
     options: { refreshDependencies?: boolean } = {},
-  ): Promise<DesktopSnapshot> => ({
+  ): Promise<DesktopSnapshot> => {
+    if (process.platform === "darwin") {
+      try { await syncWebuiSession(); reportedSessionFailure = false; }
+      catch {
+        if (!reportedSessionFailure) logStore.append("desktop", "system", "WebUI 自动登录未完成，请使用正常登录页面。");
+        reportedSessionFailure = true;
+      }
+    }
+    // Complete filesystem reads before capturing volatile runtime state. A full
+    // snapshot assembled across awaits could otherwise overwrite a newer PTY
+    // exit notification with its earlier "stopping" state.
+    const serviceCommands = await serviceManager.getCommandConfigs();
+    const moduleVersions = await readModuleVersions();
+    const initState = await initManager.getState({
+      refreshDependencies: options.refreshDependencies ?? false,
+    });
+    const startupAgreement = await initManager.getAgreementState();
+    return ({
     paths,
     runtimeOperation: resourceLocationManager.getOperationLabel(),
     services: serviceManager.snapshot(),
-    serviceCommands: await serviceManager.getCommandConfigs(),
+    serviceCommands,
     runtimeResourcePathConfigs: resourceLocationManager.getPathConfigs(),
     terminalSettings: serviceManager.getTerminalSettings(),
     serviceStartupSettings: readStartupSettings(),
@@ -1656,19 +1780,18 @@ export function registerAppIpc({
     appVersion: app.getVersion(),
     appLatestTag: remoteAppVersionCache.appLatestTag,
     appLatestSource: remoteAppVersionCache.appLatestSource,
-    moduleVersions: await readModuleVersions(),
+    moduleVersions,
     platform: process.platform,
     windowState: readManagedWindowState(getMainWindow()),
-    initState: await initManager.getState({
-      refreshDependencies: options.refreshDependencies ?? false,
-    }),
-    startupAgreement: await initManager.getAgreementState(),
+    initState,
+    startupAgreement,
     recentLogs: logStore.list(),
-  });
+    });
+  };
 
   const broadcastSnapshot = async (): Promise<void> => {
     const snapshot = await buildSnapshot();
-    autoStart.consider(snapshot);
+    startup.consider(snapshot);
     const window = getMainWindow();
     if (!window || window.isDestroyed()) {
       return;
@@ -1774,8 +1897,6 @@ export function registerAppIpc({
     }
   };
 
-  const localChatAdapter = new LocalChatAdapter(paths, initManager);
-
   const assertServicesStoppedForResourceMove = (): void => {
     const active = serviceManager
       .snapshot()
@@ -1792,6 +1913,16 @@ export function registerAppIpc({
       );
     }
   };
+
+  handle("data:inspectCoreArchive", () => resourceLocationManager.withDataOperation(assertServicesStoppedForResourceMove, async () => {
+    const selected = await dialog.showOpenDialog({ title: "選擇官方 MaiBot 資料 ZIP", properties: ["openFile"], filters: [{ name: "Official Core archive", extensions: ["zip"] }] });
+    return selected.canceled || !selected.filePaths[0] ? null : coreImport.inspect(selected.filePaths[0]);
+  }));
+  handle("data:importCoreArchiveToNewTest", (event, token: string) => resourceLocationManager.withDataOperation(assertServicesStoppedForResourceMove, () => {
+    if (typeof token !== "string") throw new Error("無效的封存預檢身分");
+    return coreImport.importNew(token, progress => { if (!event.sender.isDestroyed()) event.sender.send("data:core-import-progress", progress); });
+  }));
+  handle("data:cancelCoreImport", () => coreImport.cancel());
 
   resourceLocationManager.setApplyHandler(async () => {
     initManager.clearDependencyCache();
@@ -1907,42 +2038,38 @@ export function registerAppIpc({
     const window = getMainWindow();
     window?.webContents.send("logs:entry", entry);
   });
-  localChatAdapter.onEvent((event) => {
-    const window = getMainWindow();
-    window?.webContents.send("localChat:event", event);
-  });
 
-  ipcMain.handle("desktop:getSnapshot", async (): Promise<DesktopSnapshot> => {
+  handle("desktop:getSnapshot", async (): Promise<DesktopSnapshot> => {
     await serviceManager.refresh();
     const snapshot = await buildSnapshot();
-    autoStart.consider(snapshot);
+    startup.consider(snapshot);
     scheduleInitDependencyRefresh();
     scheduleRemoteModuleVersionsRefresh();
     return snapshot;
   });
 
-  ipcMain.handle(
+  handle(
     "desktop:getSystemPerformance",
     (): SystemPerformanceSnapshot => {
       return readSystemPerformance();
     },
   );
 
-  ipcMain.handle(
+  handle(
     "desktop:openExternal",
     async (_event, url: string): Promise<void> => {
-      await shell.openExternal(url);
+      await shell.openExternal(externalHttpUrl(url));
     },
   );
 
-  ipcMain.handle(
+  handle(
     "desktop:openPath",
     async (_event, path: string): Promise<void> => {
       await shell.openPath(path);
     },
   );
 
-  ipcMain.handle("desktop:clearWebviewCache", async (): Promise<void> => {
+  handle("desktop:clearWebviewCache", async (): Promise<void> => {
     const webviewSession = session.fromPartition(MAIBOT_WEBVIEW_PARTITION);
     await webviewSession.clearCache();
     await webviewSession.clearStorageData({
@@ -1950,11 +2077,38 @@ export function registerAppIpc({
     });
   });
 
-  ipcMain.handle("init:getState", async (): Promise<InitState> => {
+  handle("init:getState", async (): Promise<InitState> => {
     return initManager.getState({ refreshDependencies: true });
   });
 
-  ipcMain.handle("init:getMaiBotSetupStatus", () => initManager.getMaiBotSetupStatus());
+  handle("init:getMaiBotSetupStatus", () => initManager.getMaiBotSetupStatus());
+
+  handle("init:repairCorePorts", async () => {
+    if (process.platform !== "darwin") throw new Error("此本机端口修复仅用于 macOS。");
+    if (updateInFlight) throw new Error("Core 更新／启动验证仍在进行，请稍后操作。");
+    autoStart.cancel();
+    return resourceLocationManager.withPathOperation(async () => {
+      assertServicesStoppedForResourceMove();
+      const deployment = readMaiBotDeployment(paths.maibotRoot);
+      if (!deployment) throw new Error("部署记录缺失，先恢复原环境；不会改为全新安装。");
+      if (workspaceDeployment(deployment)) throw new Error("Host／Bot 工作区请在官方 Dashboard 管理 Host 监听设置；旧版单 Bot 端口修复不会修改工作区。");
+      if (persistenceProblem(paths.maibotRoot)) throw new Error("实例仍需恢复，请先完成环境恢复，再修改端口。");
+      let externalCoreRunning = false;
+      try { await verifyLiveCore(paths, initManager.readMaiBotWebUiEndpointSync().url, deployment.packageVersion); externalCoreRunning = true; }
+      catch { /* No verified live Core at this instance's WebUI endpoint. */ }
+      if (externalCoreRunning) throw new Error("此实例的 Core 仍在外部运行，请正常退出它，再修复端口。");
+      const result = await repairCorePortConflicts(paths.maibotRoot, async changes => {
+        const options: Electron.MessageBoxOptions = { type: "question", title: "修复 Core 端口冲突", message: "是否为被占用的本机端口选择新端口？",
+          detail: changes.map(c => `${c.label}：${c.before} → ${c.after}`).join("\n") + "\n\n先保存原始配置备份；只修改列出的端口，不改变监听地址。固定端口的外部客户端需同步新端口。", buttons: ["修复端口", "取消"], defaultId: 1, cancelId: 1 };
+        const window = getMainWindow();
+        return (await (window ? dialog.showMessageBox(window, options) : dialog.showMessageBox(options))).response === 0;
+      }, join(activePythonEnvironmentRoot(paths), "bin", "python3.13"));
+      serviceManager.reloadRuntimePaths();
+      logStore.append("desktop", "system", result.detail);
+      await broadcastSnapshot();
+      return result;
+    });
+  });
 
   handleRuntimeMutation("adapters:syncQqConnections", async (): Promise<InitRepairResult> => {
     await serviceManager.refresh();
@@ -1968,6 +2122,7 @@ export function registerAppIpc({
     const result = await initManager.repair((progress) => {
       logStore.append("maibot", "system", `MaiBot preparation: ${progress.log ?? progress.label}`);
       if (!event.sender.isDestroyed()) event.sender.send("modules:maibot-update-progress", progress);
+      if (progress.requiresNoticeReview || progress.phase === "failed") void broadcastSnapshot().catch(error => logStore.append("desktop", "system", `须知画面刷新失败：${String(error)}`));
     });
     logStore.append(
       "desktop",
@@ -1977,57 +2132,6 @@ export function registerAppIpc({
     await broadcastSnapshot();
     return result;
   });
-
-  handleRuntimeMutation(
-    "protocols:resetSnowLuma",
-    async (): Promise<SnowLumaResetResult> => {
-      await serviceManager.refresh();
-      if (serviceManager.snapshot().some((service) => service.id === "napcat" && isRuntimeBusy(service))) {
-        throw new Error(
-          "Stop QQ backend before resetting SnowLuma.",
-        );
-      }
-
-      const result = await initManager.resetSnowLumaComponent();
-      serviceManager.reloadRuntimePaths();
-      logStore.append(
-        "desktop",
-        "system",
-        `SnowLuma 组件已重置: ${result.snowlumaRoot}`,
-      );
-      await broadcastSnapshot();
-      return result;
-    },
-  );
-
-  handleRuntimeMutation(
-    "protocols:upgradeQqComponents",
-    async (_event, component?: import("../../shared/contracts").QqComponentUpgradeId): Promise<QqComponentUpgradeResult> => {
-      if (component !== undefined && component !== "napcat" && component !== "snowluma") throw new Error("未知协议端组件");
-      await serviceManager.refresh();
-      if (serviceManager.snapshot().some((service) => service.id === "napcat" && isRuntimeBusy(service))) {
-        throw new Error(
-          "Stop QQ backend before upgrading NapCat / SnowLuma.",
-        );
-      }
-
-      const result = await initManager.upgradeQqComponents(component);
-      serviceManager.reloadRuntimePaths();
-      const summary = result.components
-        .map(
-          (component) =>
-            `${component.name}${component.skipped ? " skipped" : ` preserved ${component.preservedEntries.length}`}`,
-        )
-        .join(", ");
-      logStore.append(
-        "desktop",
-        "system",
-        `QQ backend components upgraded: ${summary}`,
-      );
-      await broadcastSnapshot();
-      return result;
-    },
-  );
 
   handleRuntimeMutation("adapters:setQqProtocol", async (_event, protocol: "napcat" | "snowluma" | "official", options?: import("../../shared/contracts").QqProtocolOptions): Promise<InitState> => {
     if (!["napcat", "snowluma", "official"].includes(protocol)) throw new Error("Unsupported QQ protocol.");
@@ -2050,12 +2154,12 @@ export function registerAppIpc({
     await broadcastSnapshot();
   });
 
-  ipcMain.handle("protocols:getLoginInfo", async () => {
+  handle("protocols:getLoginInfo", async () => {
     const accounts = initManager.getQqBackendAccounts();
     const tokens = await serviceManager.readQqWebuiTokens();
     return {
-      napcat: { qqAccount: accounts.napcat, webuiToken: tokens.napcat },
-      snowluma: { qqAccount: accounts.snowluma, webuiToken: tokens.snowluma },
+      napcat: initManager.hasInstalledNapCat() ? { qqAccount: accounts.napcat, webuiToken: tokens.napcat } : {},
+      snowluma: initManager.hasInstalledSnowLuma() ? { qqAccount: accounts.snowluma, webuiToken: tokens.snowluma } : {},
     };
   });
 
@@ -2118,17 +2222,17 @@ export function registerAppIpc({
     },
   );
 
-  ipcMain.handle(
+  handle(
     "agreements:getState",
     async (): Promise<StartupAgreementState> => {
       return initManager.getAgreementState();
     },
   );
 
-  ipcMain.handle(
+  handle(
     "agreements:dismiss",
-    async (): Promise<StartupAgreementDismissResult> => {
-      const result = await initManager.dismissAgreements();
+    async (_event, digest?: string): Promise<StartupAgreementDismissResult> => {
+      const result = await initManager.dismissAgreements(digest);
       logStore.append(
         "desktop",
         "system",
@@ -2139,7 +2243,7 @@ export function registerAppIpc({
     },
   );
 
-  ipcMain.handle(
+  handle(
     "modules:checkMaibotUpdate",
     async (_event, target: ModuleUpdateTarget): Promise<MaiBotUpdateInfo> => {
       if (!target || typeof target.name !== "string" || !target.name.trim()) {
@@ -2157,38 +2261,128 @@ export function registerAppIpc({
     },
   );
 
-  handleDeploymentMutation(
+  handle(
     "modules:updateMaibot",
     async (
       event,
       target?: ModuleUpdateTarget,
     ): Promise<ModuleUpdateResult> => {
+      if (updateInFlight) throw new Error("另一个 Core 更新／启动验证仍在进行");
+      updateInFlight = true;
+      try {
       target ??= resolveMaiBotUpdateTarget("stable", remoteModuleVersionsCache.maibotLatestStableTag, undefined);
       if (!target || target.type !== "package" || typeof target.name !== "string" || !target.name.trim()) {
         throw new Error("没有可用的 MaiBot 更新目标，请先获取 PyPI 包版本；旧源码实例可迁移到 PyPI");
       }
       target = { type: target.type, name: target.name.trim() };
+      const macBefore = process.platform === "darwin" ? readMaiBotDeployment(paths.maibotRoot) : undefined;
+      const macTarget = process.platform === "darwin" ? assertMacUpdatePath((await new MacCompatibilityPolicy(paths).resolve(target.name,macBefore)).policy,target.name,macBefore,paths) : undefined;
       const maibot = serviceManager
         .snapshot()
         .find((service) => service.id === "maibot");
-      if (
+      if (process.platform !== "darwin" && (
         maibot?.managed ||
         maibot?.status === "starting" ||
         maibot?.status === "running" ||
         maibot?.status === "stopping"
-      ) {
+      )) {
         throw new Error("Stop MaiBot Core before updating MaiBot.");
       }
 
       logStore.append("desktop", "system", "Updating MaiBot from PyPI.");
-      const sendProgress = (progress: MaiBotModuleUpdateProgress): void => {
+      const sendProgress = (progress: MaiBotModuleUpdateProgress, confirmed = false): void => {
         if (!event.sender.isDestroyed()) {
-          event.sender.send("modules:maibot-update-progress", progress);
+          event.sender.send("modules:maibot-update-progress", process.platform === "darwin" ? macActivationProgress(progress,confirmed) : progress);
         }
+        if (progress.requiresNoticeReview || progress.phase === "failed") void broadcastSnapshot().catch(error => logStore.append("desktop", "system", `须知画面刷新失败：${String(error)}`));
       };
-      const result = await moduleUpdater.updateMaiBot(target, sendProgress);
+      if (process.platform === "darwin") {
+        if (macTarget?.approval === "isolated-test") {
+          const approval = await dialog.showMessageBox({type:"warning",title:"仅限隔离 TEST 的更新",message:"此版本组合尚未通过一般用户发布验收",detail:`本次签署政策只允许指定 TEST 实例：${paths.activeInstanceId}\n${paths.maibotRoot}\n\n这是跨版本更新与故障恢复测试的临时核准，不代表正式支持所有使用者升级。后续仍须确认安全更新操作。`,buttons:["取消","继续 TEST 验证"],defaultId:0,cancelId:0});
+          if (approval.response !== 1) throw new Error("已取消隔离 TEST 更新，原环境及资料未修改");
+        }
+        const confirm = await dialog.showMessageBox({type:"question",title:"确认安全更新",message:`更新 MaiBot ${target.name}？`,detail:`实例：${paths.activeInstanceId}\n资料位置：${paths.maibotRoot}\n目前 Core／Dashboard：${macBefore?.packageVersion ?? "未安装"}／${macBefore?.dashboardVersion ?? "未记录"}\n目标 Core／Dashboard：${target.name}／${macTarget?.patchedDashboard ?? macTarget?.dashboard}（${macTarget?.patchedDashboard ? "私人补丁" : "官方发行"}）\n\nOneKey 会停止 Core，在独立 Python 环境及资料副本中验证后切换，并恢复原本运行的服务。旧环境及资料快照保留。未经审查的 Core、Python 或 Dashboard 组合会明确阻止。\n私人 Dashboard 补丁具有独立版本与来源；仅启用已审查的组合。外部插件服务状态不包含在本机资料快照内。`,buttons:["取消","确认更新"],defaultId:0,cancelId:0});
+        if (confirm.response!==1) throw new Error("已取消更新，原环境及资料未修改");
+      }
+      const resume = process.platform === "darwin" && Boolean(maibot?.managed || maibot?.status === "running");
+      updateCancelRequested = false;
+      let result: ModuleUpdateResult;
+      let hostRunState: MaiBotHostRunState | undefined;
+      let workspaceBefore: MacActivationWorkspace | undefined;
+      let runtimeRecoveryNeeded = false;
+      try {
+        result = await resourceLocationManager.withDeploymentOperation(async () => {
+          if (resume) {
+            hostRunState = await serviceManager.captureMaiBotHostRunState();
+            runtimeRecoveryNeeded = true;
+            await serviceManager.stopAndWait("maibot");
+          }
+          if (updateShutdownRequested || updateCancelRequested) throw new Error("已取消更新，原环境及资料未修改");
+          const current = serviceManager.snapshot().find(s => s.id === "maibot");
+          if (current?.managed || (current && ["starting","running","stopping"].includes(current.status))) throw new Error("Core 尚未停止，已取消更新");
+          if (macBefore?.workspace) {
+            // Capture the official roster before activation or recovery. An
+            // HTTP response must never define its own health expectation.
+            workspaceBefore = {
+              generation: macBefore.generation,
+              bots: await readActiveWorkspaceBots(paths.maibotRoot, pythonDependencyManager.getPythonPath()),
+            };
+          }
+          runtimeRecoveryNeeded = true;
+          return moduleUpdater.updateMaiBot(target,sendProgress);
+        });
+      } catch (error) {
+        // A rejected intent snapshot has not stopped or changed the runtime.
+        if (!runtimeRecoveryNeeded) throw error;
+        initManager.clearDependencyCache(); serviceManager.reloadRuntimePaths();
+        if (resume && !updateShutdownRequested && !persistenceProblem(paths.maibotRoot)) { await serviceManager.stopAndWait("maibot"); await serviceManager.startMaiBotWithRunState(hostRunState).catch(restartError => logStore.append("desktop","system",`恢复旧版启动失败：${String(restartError)}`)); }
+        throw error;
+      }
       initManager.clearDependencyCache();
       serviceManager.reloadRuntimePaths();
+      if ((resume || process.platform === "darwin") && !updateShutdownRequested) {
+        const legacyCheck=createLiveCoreVerifier(paths,()=>initManager.readMaiBotWebUiEndpointSync().url);
+        let hostCheck: {generation:string;verify:(version:string)=>Promise<void>}|undefined;
+        const checkLiveCore=async(version:string)=>{
+          const state=readMaiBotDeployment(paths.maibotRoot)!;
+          await serviceManager.assertMaiBotListenerOwned();
+          if(workspaceDeployment(state)) {
+            if (hostCheck?.generation !== state.generation) {
+              const bots = macActivationBots(paths.maibotRoot, state, workspaceBefore);
+              hostCheck = { generation: state.generation, verify: createLiveWorkspaceVerifier(paths,
+                () => initManager.readMaiBotWebUiEndpointSync().url, async () => bots, undefined, hostRunState?.runningBotIds) };
+            }
+            await hostCheck.verify(version);
+          }else await legacyCheck(version);
+        };
+        await completeMacActivation({
+          result,resume,closing:()=>updateShutdownRequested,cancelled:()=>updateCancelRequested,
+          start:async()=>{await serviceManager.startMaiBotWithRunState(hostRunState);},stop:async()=>{await serviceManager.stopAndWait("maibot");},
+          stopped:()=>{const s=serviceManager.snapshot().find(s=>s.id==="maibot");return s?.status==="error" || s?.status==="stopped";},
+          stoppedReason:()=>serviceManager.snapshot().find(s=>s.id==="maibot")?.error,
+          check:checkLiveCore,
+          validateData: async () => {
+            const state = readMaiBotDeployment(paths.maibotRoot)!;
+            if (!state.workspace) {
+              await pythonDependencyManager.execute(["-I", join(paths.runtimeRoot, "../macos-update/verify-instance.py"), "check", paths.maibotRoot, result.after!]);
+              return;
+            }
+            const bots = macActivationBots(paths.maibotRoot, state, workspaceBefore).map(bot => ({
+              id: bot.id, directory: relative(paths.maibotRoot, bot.root) || ".", desiredState: bot.desiredState,
+            }));
+            const snapshot = result.changed && result.before && state.updateTransaction
+              ? join(paths.maibotRoot, ".onekey/transactions", state.updateTransaction, "snapshot") : undefined;
+            await checkMacWorkspace(paths, pythonDependencyManager, { ...state, workspace: { ...state.workspace, bots } },
+              state.workspace.sdkVersion, "check", snapshot);
+          },
+          confirm:()=>moduleUpdater.confirmActivation(),
+          rollback:reason=>resourceLocationManager.withDeploymentOperation(()=>moduleUpdater.rollbackMaiBot(reason)),
+          reload:()=>{initManager.clearDependencyCache();serviceManager.reloadRuntimePaths();},
+          diagnostic:message=>logStore.append("desktop","system",message),
+        });
+      }
+      if (process.platform === "darwin" && updateShutdownRequested) throw new Error("App 正在关闭；实际启动验证未完成，重开时将恢复未确认交易。");
+      sendProgress({phase:"completed",percent:100,label:result.changed?"实际目录启动验证完成；旧环境及配对资料快照已保留":"版本与实际启动验证完成；现有 generation 未更动",updatedAt:Date.now()},true);
       // The deployment record is authoritative. Discard legacy tag/branch/dev selections.
       await rm(maibotUpdateSelectionPath, { force: true }).catch(() => undefined);
       logStore.append(
@@ -2198,8 +2392,30 @@ export function registerAppIpc({
       );
       await broadcastSnapshot();
       return result;
+      } finally { updateInFlight = false; }
     },
   );
+
+  const manageCompatibilityPolicy = async (action: string) => {
+    if (process.platform !== "darwin") throw new Error("此政策入口仅供 macOS 使用");
+    const policy = new MacCompatibilityPolicy(paths);
+    if (action === "status") return (await policy.load()).status;
+    if (!["refresh","import"].includes(action)) throw new Error("政策操作无效");
+    if (updateInFlight) throw new Error("Core 更新／启动验证仍在进行，不能替换政策");
+    return resourceLocationManager.withDeploymentOperation(async () => {
+      if (action === "refresh") return policy.refresh();
+      const result = await dialog.showOpenDialog({title:"匯入已签署相容性政策",properties:["openFile"],filters:[{name:"Signed compatibility policy",extensions:["json"]}]});
+      if (result.canceled || !result.filePaths[0]) return null;
+      const {readFile,stat} = await import("node:fs/promises");
+      if ((await stat(result.filePaths[0])).size > 1024*1024) throw new Error("政策文件超过 1 MiB");
+      const accepted = await policy.accept(await readFile(result.filePaths[0]));
+      logStore.append("desktop","system",`相容性政策已验证：${accepted.authority} / serial ${accepted.serial} / ${accepted.digest}`);
+      return accepted;
+    });
+  };
+  handle("modules:compatibilityPolicy", (_event, action: string) => manageCompatibilityPolicy(action));
+
+  handle("modules:cancelMaibotUpdate", (): boolean => { updateCancelRequested = true; moduleUpdater.cancelMaiBotUpdate(); return true; });
 
   handleDeploymentMutation("modules:rollbackMaibot", async (): Promise<void> => {
     const maibot = serviceManager.snapshot().find((service) => service.id === "maibot");
@@ -2211,21 +2427,21 @@ export function registerAppIpc({
     await broadcastSnapshot();
   });
 
-  ipcMain.handle(
+  handle(
     "modules:refreshVersions",
     async (): Promise<DesktopSnapshot> => {
       return refreshRemoteVersionsNow();
     },
   );
 
-  ipcMain.handle(
+  handle(
     "modules:listMaibotTags",
     async (): Promise<ModuleTagOption[]> => {
       return moduleUpdater.listMaiBotTags();
     },
   );
 
-  ipcMain.handle(
+  handle(
     "data:cancelMaibotBackupOperation",
     async (): Promise<boolean> => {
       if (!maiBotBackupAbortController) {
@@ -2236,7 +2452,7 @@ export function registerAppIpc({
     },
   );
 
-  handleRuntimeMutation(
+  handle(
     "data:exportMaibotBackup",
     async (event): Promise<MaiBotBackupExportResult | null> => {
       const sendProgress = (progress: MaiBotBackupProgress): void => {
@@ -2272,6 +2488,13 @@ export function registerAppIpc({
       if (result.canceled || !result.filePath) {
         return null;
       }
+      return withLongPathRepair(() => resourceLocationManager.withDataOperation(() => {
+        if (isQuitting()) throw new Error("一键包正在退出，备份或还原未开始。");
+        const core = serviceManager.snapshot().find(service => service.id === "maibot");
+        if (core?.managed || core?.status === "starting" || core?.status === "running" || core?.status === "stopping") {
+          throw new Error("请先停止 MaiBot Core，再执行备份或还原。");
+        }
+      }, async () => {
       if (maiBotBackupAbortController) {
         throw new Error("已有 MaiBot 迁移任务正在运行。");
       }
@@ -2306,10 +2529,11 @@ export function registerAppIpc({
           maiBotBackupAbortController = null;
         }
       }
+      }));
     },
   );
 
-  handleRuntimeMutation(
+  handle(
     "data:importMaibotBackup",
     async (event): Promise<MaiBotBackupImportResult | null> => {
       const sendProgress = (progress: MaiBotBackupProgress): void => {
@@ -2344,6 +2568,13 @@ export function registerAppIpc({
       if (result.canceled || result.filePaths.length === 0) {
         return null;
       }
+      return withLongPathRepair(() => resourceLocationManager.withDataOperation(() => {
+        if (isQuitting()) throw new Error("一键包正在退出，备份或还原未开始。");
+        const core = serviceManager.snapshot().find(service => service.id === "maibot");
+        if (core?.managed || core?.status === "starting" || core?.status === "running" || core?.status === "stopping") {
+          throw new Error("请先停止 MaiBot Core，再执行备份或还原。");
+        }
+      }, async () => {
       if (maiBotBackupAbortController) {
         throw new Error("已有 MaiBot 迁移任务正在运行。");
       }
@@ -2378,6 +2609,7 @@ export function registerAppIpc({
           maiBotBackupAbortController = null;
         }
       }
+      }));
     },
   );
 
@@ -2477,7 +2709,7 @@ export function registerAppIpc({
     },
   );
 
-  ipcMain.handle(
+  handle(
     "data:getMaibotStorageStats",
     async (): Promise<MaiBotStorageStats> => {
       return initManager.getMaiBotStorageStats();
@@ -2539,21 +2771,21 @@ export function registerAppIpc({
     },
   );
 
-  ipcMain.handle(
+  handle(
     "launcher:resetSettings",
     async (): Promise<LauncherResetResult> => {
       return resourceLocationManager.withPathOperation(() => resetLauncherSettings());
     },
   );
 
-  ipcMain.handle(
+  handle(
     "launcher:resetAll",
     async (): Promise<LauncherResetResult> => {
       return resourceLocationManager.withPathOperation(() => resetLauncherAll());
     },
   );
 
-  ipcMain.handle(
+  handle(
     "launcher:saveNetworkProxySettings",
     async (
       _event,
@@ -2572,7 +2804,7 @@ export function registerAppIpc({
     },
   );
 
-  ipcMain.handle(
+  handle(
     "launcher:saveUiSettings",
     async (
       _event,
@@ -2589,11 +2821,11 @@ export function registerAppIpc({
     },
   );
 
-  ipcMain.handle("launcher:getSourceSettings", (): SourceSettings => {
+  handle("launcher:getSourceSettings", (): SourceSettings => {
     return sourceSettingsManager.getSettings();
   });
 
-  ipcMain.handle(
+  handle(
     "launcher:saveSourceSettings",
     async (_event, settings: SourceSettingsUpdate): Promise<SourceSettings> => {
       const result = await sourceSettingsManager.saveSettings(settings);
@@ -2607,7 +2839,7 @@ export function registerAppIpc({
     },
   );
 
-  ipcMain.handle(
+  handle(
     "launcher:resetSourceSettings",
     async (): Promise<SourceSettings> => {
       const result = await sourceSettingsManager.resetSettings();
@@ -2621,7 +2853,7 @@ export function registerAppIpc({
     },
   );
 
-  ipcMain.handle(
+  handle(
     "launcher:selectAppIcon",
     async (_event, iconId: AppIconId): Promise<AppIconSettings> => {
       const result = await appIconManager.select(iconId);
@@ -2630,14 +2862,14 @@ export function registerAppIpc({
     },
   );
 
-  ipcMain.handle(
+  handle(
     "launcher:checkUpdate",
     async (): Promise<LauncherUpdateInfo> => {
       return publicLauncherUpdateInfo(await checkLauncherUpdate());
     },
   );
 
-  ipcMain.handle(
+  handle(
     "launcher:downloadAndInstallUpdate",
     async (event): Promise<LauncherUpdateApplyResult> => {
       const sendProgress = (progress: LauncherUpdateDownloadProgress): void => {
@@ -2650,6 +2882,19 @@ export function registerAppIpc({
         phase: "checking",
         receivedBytes: 0,
       });
+      if (macLauncherUpdater) {
+        await assertLauncherUpdateAllowed(serviceManager);
+        return resourceLocationManager.withDataOperation(assertServicesStoppedForResourceMove, async () => {
+          const update = await macLauncherUpdater.download(() => sendProgress({ phase: "downloading", receivedBytes: 0 }));
+          // Close the common runtime gate synchronously before releasing the
+          // exclusive lease, then let Squirrel install and relaunch after cleanup.
+          requestQuitForLauncherUpdate();
+          try { sendProgress({ phase: "completed", receivedBytes: update.assetSize ?? 0, totalBytes: update.assetSize, percent: 100 }); }
+          catch { /* The closing window cannot invalidate a natively staged update. */ }
+          return { update, started: true, willQuit: true };
+        });
+      }
+      if (componentPolicy().coreOnly) throw new UnsupportedPlatformFeatureError("Alpha 启动器自动更新（尚未配置下游发行源，请手动替换 App）");
       await assertLauncherUpdateAllowed(serviceManager);
       const update = await checkLauncherUpdate();
       if (!update.available) {
@@ -2704,15 +2949,15 @@ export function registerAppIpc({
     },
   );
 
-  ipcMain.handle("launcher:quit", (): void => {
+  handle("launcher:quit", (): void => {
     requestQuit();
   });
 
-  ipcMain.handle("pythonDeps:getState", (): PythonEnvironmentState => {
+  handle("pythonDeps:getState", (): PythonEnvironmentState => {
     return pythonDependencyManager.getState();
   });
 
-  ipcMain.handle(
+  handle(
     "pythonDeps:saveSourcePreset",
     async (
       _event,
@@ -2724,7 +2969,7 @@ export function registerAppIpc({
     },
   );
 
-  ipcMain.handle(
+  handle(
     "pythonDeps:listVersions",
     async (
       _event,
@@ -2770,62 +3015,91 @@ export function registerAppIpc({
     },
   );
 
-  ipcMain.handle(
+  handleRuntimeMutation(
     "services:start",
-    async (_event, serviceId: ServiceId): Promise<ServiceDescriptor> => {
-      autoStart.cancel();
-      const descriptor = await serviceManager.start(serviceId);
+    async (_event, serviceId: ServiceId, expectedBotId?: string): Promise<ServiceDescriptor> => {
+      cancelAutoStart();
+      const descriptor = await serviceManager.runLauncherAction(serviceId, "start", expectedBotId);
       await broadcastSnapshot();
       return descriptor;
     },
   );
 
-  ipcMain.handle(
+  handleRuntimeMutation(
     "services:stop",
-    async (_event, serviceId: ServiceId): Promise<ServiceDescriptor> => {
-      autoStart.cancel();
-      const descriptor = await serviceManager.stop(serviceId);
+    async (_event, serviceId: ServiceId, expectedBotId?: string): Promise<ServiceDescriptor> => {
+      cancelAutoStart();
+      const descriptor = await serviceManager.runLauncherAction(serviceId, "stop", expectedBotId);
       await broadcastSnapshot();
       return descriptor;
     },
   );
 
-  ipcMain.handle(
+  handleRuntimeMutation(
     "services:restart",
     async (_event, serviceId: ServiceId): Promise<ServiceDescriptor> => {
-      autoStart.cancel();
-      const descriptor = await serviceManager.restart(serviceId);
+      cancelAutoStart();
+      const descriptor = await serviceManager.runLauncherAction(serviceId, "restart");
       await broadcastSnapshot();
       return descriptor;
     },
   );
 
-  ipcMain.handle(
+  handleRuntimeMutation(
     "services:startAll",
     async (): Promise<ServiceDescriptor[]> => {
-      autoStart.cancel();
+      cancelAutoStart();
       try {
-        return await serviceManager.startAll();
+        return await serviceManager.runLauncherGroupAction("start");
       } finally {
         await broadcastSnapshot();
       }
     },
   );
 
-  ipcMain.handle("services:stopAll", async (): Promise<ServiceDescriptor[]> => {
-    autoStart.cancel();
-    const services = await serviceManager.stopAll();
+  handleRuntimeMutation("services:stopAll", async (): Promise<ServiceDescriptor[]> => {
+    cancelAutoStart();
+    const services = await serviceManager.runLauncherGroupAction("stop");
     await broadcastSnapshot();
     return services;
   });
 
-  ipcMain.handle("services:refresh", async (): Promise<ServiceDescriptor[]> => {
+  handle("services:selectMaiBotInstance", (_event, botId: unknown): void => {
+    if (botId !== null && (typeof botId !== "string" || !/^[0-9a-f]{32}$/u.test(botId))) {
+      throw new Error("无效的麦麦实例 ID");
+    }
+    serviceManager.selectMaiBotInstance(botId);
+  });
+
+  handleRuntimeMutation("services:startMaiBotHost", async (): Promise<ServiceDescriptor> => {
+    cancelAutoStart();
+    const service = await serviceManager.startMaiBotHost();
+    await broadcastSnapshot();
+    return service;
+  });
+
+  handleRuntimeMutation("services:prepareMaiBotWebui", async (): Promise<ServiceDescriptor> => {
+    cancelAutoStart();
+    const service = await serviceManager.prepareMaiBotWebui();
+    await broadcastSnapshot();
+    return service;
+  });
+
+  handleRuntimeMutation("services:stopMaiBotHost", async (): Promise<ServiceDescriptor> => {
+    cancelAutoStart();
+    if (await serviceManager.detectMaiBotLaunchMode() !== "host") throw new Error("当前 MaiBot 未提供独立宿主管理");
+    const service = await serviceManager.stop("maibot");
+    await broadcastSnapshot();
+    return service;
+  });
+
+  handle("services:refresh", async (): Promise<ServiceDescriptor[]> => {
     const services = await serviceManager.refresh();
     await broadcastSnapshot();
     return services;
   });
 
-  ipcMain.handle(
+  handleRuntimeMutation(
     "services:saveCommandConfig",
     async (
       _event,
@@ -2837,7 +3111,7 @@ export function registerAppIpc({
     },
   );
 
-  ipcMain.handle(
+  handleRuntimeMutation(
     "services:resetCommandConfig",
     async (
       _event,
@@ -2849,7 +3123,7 @@ export function registerAppIpc({
     },
   );
 
-  ipcMain.handle(
+  handleRuntimeMutation(
     "services:saveTerminalSettings",
     async (_event, settings: TerminalSettings): Promise<TerminalSettings> => {
       const config = await serviceManager.saveTerminalSettings(settings);
@@ -2858,7 +3132,7 @@ export function registerAppIpc({
     },
   );
 
-  ipcMain.handle(
+  handleRuntimeMutation(
     "services:saveStartupSettings",
     async (
       _event,
@@ -2880,7 +3154,7 @@ export function registerAppIpc({
     },
   );
 
-  ipcMain.handle("resources:choosePath", async (_event, key: RuntimeResourcePathKey, mode: ResourcePathMode): Promise<string | null> => {
+  handle("resources:choosePath", async (_event, key: RuntimeResourcePathKey, mode: ResourcePathMode): Promise<string | null> => {
     if (!["maibot", "napcat", "snowluma"].includes(key) || !["copy", "existing"].includes(mode)) throw new Error("无效的目录操作");
     return resourceLocationManager.withPathOperation(async () => {
       assertServicesStoppedForResourceMove();
@@ -2899,16 +3173,16 @@ export function registerAppIpc({
     if (!instanceRegistry) throw new Error("实例索引尚未初始化，请完全退出并重新启动。");
     return instanceRegistry;
   };
-  ipcMain.handle("instances:list", () => instanceRegistry?.snapshot() ?? null);
-  ipcMain.handle("instances:create", (_event, request: InstanceCreateRequest) => resourceLocationManager.withPathOperation(async () => requireRegistry().create(request, [paths.installRoot])));
-  ipcMain.handle("instances:rename", (_event, id: string, name: string) => resourceLocationManager.withPathOperation(async () => {
+  handle("instances:list", () => instanceRegistry?.snapshot() ?? null);
+  handle("instances:create", (_event, request: InstanceCreateRequest) => resourceLocationManager.withPathOperation(async () => requireRegistry().create(request, [paths.installRoot, ...(paths.appBundleRoot ? [paths.appBundleRoot] : [])])));
+  handle("instances:rename", (_event, id: string, name: string) => resourceLocationManager.withPathOperation(async () => {
     const state = requireRegistry().rename(id, name);
     if (id === paths.activeInstanceId) { paths.activeInstanceName = name.trim(); getMainWindow()?.setTitle(`MaiBot OneKey · ${paths.activeInstanceName}`); }
     await broadcastSnapshot();
     return state;
   }));
-  ipcMain.handle("instances:remove", (_event, id: string) => resourceLocationManager.withPathOperation(async () => requireRegistry().remove(id)));
-  ipcMain.handle("instances:select", (_event, id: string) => resourceLocationManager.withPathOperation(async () => {
+  handle("instances:remove", (_event, id: string) => resourceLocationManager.withPathOperation(async () => requireRegistry().remove(id)));
+  handle("instances:select", (_event, id: string) => resourceLocationManager.withPathOperation(async () => {
     assertServicesStoppedForResourceMove();
     const registry = requireRegistry();
     if (id === paths.activeInstanceId) return;
@@ -2924,70 +3198,37 @@ export function registerAppIpc({
     registry.select(id);
     try {
       if (restartFile) writeFileSync(restartFile, "restart", { flag: "wx" });
-      else app.relaunch({ args: [...process.argv.slice(1).filter(arg => arg !== INSTANCE_RELAUNCH_ARG), INSTANCE_RELAUNCH_ARG] });
+      else app.relaunch(instanceRelaunchOptions({ platform: process.platform, packaged: app.isPackaged,
+        bundleRoot: paths.appBundleRoot, execPath: process.execPath, argv: process.argv }));
     } catch (error) {
       if (paths.activeInstanceId) registry.select(paths.activeInstanceId);
       throw error;
     }
     app.quit();
   }));
-  ipcMain.handle("resources:inspectPath", (_event, key: RuntimeResourcePathKey, path: string, mode: ResourcePathMode): Promise<ResourcePathPlan> => resourceLocationManager.inspectPath(key, path, mode));
-  ipcMain.handle("resources:applyPath", async (_event, plan: ResourcePathPlan): Promise<RuntimeResourcePathChangeResult> => {
+  handle("resources:inspectPath", (_event, key: RuntimeResourcePathKey, path: string, mode: ResourcePathMode): Promise<ResourcePathPlan> => resourceLocationManager.inspectPath(key, path, mode));
+  handle("resources:applyPath", async (_event, plan: ResourcePathPlan): Promise<RuntimeResourcePathChangeResult> => {
     const result = await resourceLocationManager.applyPlan(plan);
     logStore.append("desktop", "system", `组件目录已${plan.mode === "copy" ? "复制并切换" : "切换"}: ${result.previousPath} -> ${result.path}`);
     await broadcastSnapshot().catch((error) => logStore.append("desktop", "system", `目录已切换，界面刷新失败: ${String(error)}`));
     return result;
   });
-  ipcMain.handle("resources:cancelOperation", (_event, operationId: string): boolean => resourceLocationManager.cancelOperation(operationId));
-  ipcMain.handle("resources:getProgress", (): ResourcePathProgress | null => resourceLocationManager.getProgress());
+  handle("resources:cancelOperation", (_event, operationId: string): boolean => resourceLocationManager.cancelOperation(operationId));
+  handle("resources:getProgress", (): ResourcePathProgress | null => resourceLocationManager.getProgress());
 
-  ipcMain.handle("logs:list", (): LogEntry[] => logStore.list());
+  handle("logs:list", (): LogEntry[] => logStore.list());
 
-  ipcMain.handle("logs:clear", (): void => {
+  handle("logs:clear", (): void => {
     logStore.clear();
     void broadcastSnapshot();
   });
 
-  ipcMain.handle(
-    "localChat:connect",
-    async (
-      _event,
-      request?: LocalChatConnectRequest,
-    ): Promise<LocalChatConnectionState> => {
-      return localChatAdapter.connect(request);
-    },
-  );
-
-  ipcMain.handle("localChat:disconnect", async (): Promise<void> => {
-    localChatAdapter.disconnect();
-  });
-
-  ipcMain.handle(
-    "localChat:send",
-    async (
-      _event,
-      request: LocalChatSendRequest,
-    ): Promise<LocalChatMessageEvent> => {
-      return localChatAdapter.send(request);
-    },
-  );
-
-  ipcMain.handle(
-    "localChat:listMessages",
-    async (
-      _event,
-      request?: LocalChatConnectRequest,
-    ): Promise<LocalChatMessageEvent[]> => {
-      return localChatAdapter.listMessages(request);
-    },
-  );
-
-  ipcMain.handle("desktop:openLogsDirectory", async (): Promise<void> => {
+  handle("desktop:openLogsDirectory", async (): Promise<void> => {
     await mkdir(paths.logsRoot, { recursive: true });
     await shell.openPath(paths.logsRoot);
   });
 
-  ipcMain.handle(
+  handle(
     "desktop:chooseCloseAction",
     async (_event, action: CloseAction): Promise<void> => {
       const mainWindow = getMainWindow();
@@ -3001,31 +3242,25 @@ export function registerAppIpc({
     },
   );
 
-  ipcMain.handle("desktop:show", (): void => showMainWindow());
+  handle("desktop:show", (): void => showMainWindow());
 
-  ipcMain.handle("desktop:window:minimize", (): void => {
+  handle("desktop:window:minimize", (): void => {
     getMainWindow()?.minimize();
   });
 
-  ipcMain.handle("desktop:window:toggleMaximize", (): WindowState | void => {
-    const window = getMainWindow();
-    if (!window) return;
-    if (miniMode) return applyMiniMode(false);
-    return isShellWindowMaximized(window)
-      ? restoreShellWindow(window)
-      : maximizeShellWindow(window);
-  });
+  handle("desktop:window:toggleMaximize", toggleMaximize);
+  handle("desktop:window:toggleFullscreen", toggleFullscreen);
 
-  ipcMain.handle("desktop:window:close", (): void => {
+  handle("desktop:window:close", (): void => {
     getMainWindow()?.close();
   });
 
-  ipcMain.handle(
+  handle(
     "desktop:window:setMiniMode",
-    (_event, enabled: boolean): WindowState => applyMiniMode(enabled === true),
+    (_event, enabled: boolean): Promise<WindowState> => windowOperations.run(() => applyMiniMode(enabled === true)),
   );
 
-  ipcMain.handle(
+  handle(
     "desktop:window:startResize",
     (
       _event,
@@ -3035,18 +3270,18 @@ export function registerAppIpc({
     ): WindowState => startWindowResize(edge, screenX, screenY),
   );
 
-  ipcMain.handle(
+  handle(
     "desktop:window:resizeTo",
     (_event, screenX: number, screenY: number): WindowState =>
       resizeWindowTo(screenX, screenY),
   );
 
-  ipcMain.handle(
+  handle(
     "desktop:window:finishResize",
     (): WindowState => finishWindowResize(),
   );
 
-  ipcMain.handle(
+  handle(
     "desktop:window:getState",
     (): WindowState => readManagedWindowState(getMainWindow()),
   );
@@ -3054,13 +3289,27 @@ export function registerAppIpc({
   void broadcastSnapshot().catch((error) => logStore.append("desktop", "system", `启动状态检查失败: ${String(error)}`));
 
   return {
-    localChatAdapter,
+    toggleFullscreen,
+    leaveFullscreen,
+    toggleMaximize,
+    cancelBackupOperation: () => { maiBotBackupAbortController?.abort(); coreImport.cancel(); },
+    cancelUpdateForQuit: () => { updateShutdownRequested = true; moduleUpdater.cancelMaiBotUpdate(); macLauncherUpdater?.cancelForQuit(); },
+    importCompatibilityPolicy: async () => {
+      try {
+        const status = await manageCompatibilityPolicy("import");
+        if (status) await dialog.showMessageBox({type:"info",message:"相容性政策签名已验证",detail:`${status.authority}\nserial ${status.serial}\n可用 Core：${status.versions.join("、")}\n回到 GUI 重新检查或重试安装。现有资料未修改。`});
+      } catch(error) { dialog.showErrorBox("政策未匯入，现有资料保留",String(error)); }
+    },
+    normalWindowBounds: () => {
+      const window = getMainWindow();
+      if (!window || window.isDestroyed()) return undefined;
+      return miniMode ? miniRestoreBounds ?? undefined : isShellWindowMaximized(window) ? getShellRestoreBounds(window) : window.getNormalBounds();
+    },
     dispose: () => {
       autoStart.cancel();
       app.off("before-quit", cancelAutoStart);
       resourceLocationManager.off("operation-change", onResourceOperation);
       resourceLocationManager.off("progress", onResourceProgress);
-      localChatAdapter.dispose();
     },
   };
 }

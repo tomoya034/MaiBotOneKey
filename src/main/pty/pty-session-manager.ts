@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { spawn as spawnChild } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -19,6 +19,7 @@ import type {
 } from "../../shared/contracts";
 import { decodePtyData, encodePtyInput, getNodePtyEncoding, getWindowsCodePage } from "./encoding";
 import { PtyOutputHistory } from "./output-history";
+import { CursorResponder } from "./cursor-responder";
 import { mergeProcessEnvironment } from "../process-environment";
 
 const MIN_COLS = 5;
@@ -183,7 +184,7 @@ function ensureExecutable(path: string): void {
     return;
   }
 
-  chmodSync(path, stat.mode | 0o755);
+  throw new Error(`PTY helper is not executable; repair the installation (bundle is read-only): ${path}`);
 }
 
 function ensureNodePtySpawnHelperExecutable(): void {
@@ -209,6 +210,7 @@ function ensureNodePtySpawnHelperExecutable(): void {
 
 class PtySession {
   private ptyProcess: nodePty.IPty | null = null;
+  private cursorResponder: CursorResponder | null = null;
   private readonly outputHistory = new PtyOutputHistory();
   private stopTimer: NodeJS.Timeout | null = null;
   private readonly createdAt = Date.now();
@@ -282,8 +284,17 @@ class PtySession {
     };
     this.emitSnapshot();
 
+    if (process.platform === "darwin") {
+      this.cursorResponder = new CursorResponder(this.snapshot.cols, this.snapshot.rows, data => {
+        if (this.status === "running" || this.status === "stopping") {
+          try { this.ptyProcess?.write(data); } catch { /* The child may have exited before its PTY exit callback. */ }
+        }
+      });
+    }
+
     this.ptyProcess.onData((data) => {
       const decoded = decodePtyData(data as string | Buffer, encoding);
+      this.cursorResponder?.write(decoded, this.snapshot.cols, this.snapshot.rows);
       this.emitEvent("data", {
         ...this.outputHistory.append(decoded, this.snapshot.cols, this.snapshot.rows),
         sessionId: this.id,
@@ -292,6 +303,8 @@ class PtySession {
     });
 
     this.ptyProcess.onExit(({ exitCode, signal }) => {
+      this.cursorResponder?.dispose();
+      this.cursorResponder = null;
       this.clearStopTimer();
       this.snapshot = {
         ...this.snapshot,
@@ -331,6 +344,7 @@ class PtySession {
       cols,
       rows,
     };
+    this.cursorResponder?.write("", cols, rows);
 
     this.emitEvent("data", {
       ...this.outputHistory.append("", cols, rows),
@@ -394,7 +408,11 @@ class PtySession {
       return;
     }
 
-    this.ptyProcess.kill();
+    // forkpty creates a session/group for this managed process. Include descendants.
+    if (this.pid) {
+      try { process.kill(-this.pid, "SIGKILL"); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+    }
   }
 
   getSnapshot(): PtySessionSnapshot {

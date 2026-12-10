@@ -1,6 +1,6 @@
 {
   "name": "maibot-onekey-desktop",
-  "version": "0.7.4",
+  "version": "0.9.4",
   "description": "Electron shell for MaiBot OK.",
   "author": "![1779700604525](image/package/1779700604525.png)MotricSeven",
   "license": "GPL-3.0-only",
@@ -9,7 +9,7 @@
   "scripts": {
     "dev": "bun run scripts/dev/start-dev.ts --mode pypi",
     "dev:pypi": "bun run scripts/dev/start-dev.ts --mode pypi",
-    "dev:instances": "bun run scripts/dev/start-instances.ts",
+    "dev:instances": "bun run scripts/dev/start-dev.ts --mode pypi --instances",
     "dev:source:init": "bun run scripts/dev/init-maibot-source.ts",
     "dev:source": "bun run scripts/dev/start-dev.ts --mode source",
     "dev:source:webui": "bun run scripts/dev/start-dev.ts --mode source --local-dashboard",
@@ -31,13 +31,17 @@
     "release:win:standard": "bun run release:win",
     "release:win:snowluma": "bun run release:check --snowluma-only && bun run release:patch-nsis && bun run build && bun run scripts/release/build-windows-variants.ts --snowluma-only",
     "pack:win": "bun run release:win",
-    "test": "bun test scripts/tests"
+    "test": "bun test scripts/tests",
+    "release:mac:prepare": "bun run scripts/release/macos/prepare-runtime.ts",
+    "pack:mac:alpha": "bun run release:mac:prepare && bun run build && electron-builder --config scripts/release/macos/config.cjs --mac --arm64 --dir --publish never",
+    "pack:mac:beta-rc": "umask 022 && bun run release:mac:prepare && bun run build && electron-builder --config scripts/release/macos/config-beta-rc.cjs --mac --arm64 --dir --publish never"
   },
   "dependencies": {
     "@radix-ui/react-slot": "^1.2.3",
     "@radix-ui/react-tabs": "^1.1.13",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-unicode11": "^0.9.0",
+    "@xterm/headless": "6.0.0",
     "@xterm/xterm": "^6.0.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -60,7 +64,6 @@
     "@types/react-dom": "^19.1.9",
     "@types/ws": "^8.18.1",
     "@vitejs/plugin-react": "^5.0.3",
-    "@xterm/headless": "6.0.0",
     "electron": "^38.1.2",
     "electron-builder": "^26.0.12",
     "electron-vite": "^4.0.1",
@@ -224,71 +227,16 @@
       ]
     },
     "mac": {
-      "icon": "resources/icon.icns",
-      "extraResources": [
-        {
-          "from": "modules/napcat",
-          "to": "modules/napcat",
-          "filter": [
-            "**/*",
-            "!**/.git/**",
-            "!**/__pycache__/**",
-            "!**/*.pyc",
-            "!**/*linux*",
-            "!**/*win32*",
-            "!**/*.bat",
-            "!**/*.dll",
-            "!**/*.exe",
-            "!napcat-macos-launch.sh",
-            "!native/dpapi/**",
-            "!native/pty/**",
-            "!*.db",
-            "!*.db-*",
-            "!*.log",
-            "!config/**",
-            "!cache/**",
-            "!data/**",
-            "!logs/**",
-            "!temp/**",
-            "!tmp/**",
-            "!napcat/config/**",
-            "!napcat/cache/**",
-            "!napcat/data/**",
-            "!napcat/logs/**",
-            "!napcat/temp/**",
-            "!napcat/tmp/**",
-            "!versions/**/resources/app/napcat/cache/**",
-            "!versions/**/resources/app/napcat/config/**",
-            "!versions/**/resources/app/napcat/data/**",
-            "!versions/**/resources/app/napcat/logs/**",
-            "!versions/**/resources/app/napcat/temp/**",
-            "!versions/**/resources/app/napcat/tmp/**"
-          ]
-        },
-        {
-          "from": "modules/napcat/node_modules",
-          "to": "modules/napcat/node_modules",
-          "filter": [
-            "**/*",
-            "!**/.git/**",
-            "!**/*.log"
-          ]
-        },
-        {
-          "from": "resources/napcat/napcat-macos-launch.sh",
-          "to": "modules/napcat/napcat-macos-launch.sh"
-        },
-        {
-          "from": "resources/napcat/napcat.json",
-          "to": "modules/napcat/config/napcat.json"
-        }
-      ]
+      "icon": "resources/icon.icns"
     },
     "linux": {
       "icon": "resources/icon.png"
     },
     "nsis": {
-      "installerLanguages": ["zh_CN", "en_US"],
+      "installerLanguages": [
+        "zh_CN",
+        "en_US"
+      ],
       "oneClick": false,
       "perMachine": false,
       "include": "installer.nsh",

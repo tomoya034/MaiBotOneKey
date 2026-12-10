@@ -7,6 +7,10 @@ import { PythonDependencyManager } from "./python-dependency-manager";
 import { explainMaiBotUpdateError } from "../../shared/maibot-update-error";
 import { SourceSettingsManager } from "./source-settings-manager";
 import { deploymentFile, isMaiBotPackageMode, maiBotEnvironmentRoot, readMaiBotDeployment, type MaiBotDeployment } from "./maibot-deployment-state";
+import { persistenceProblem } from "./deployment-recovery";
+import { recordDeploymentEvent } from "./launch-diagnostics";
+import { assertMacUpdatePath, MacCompatibilityPolicy } from "./macos-compatibility-policy";
+import { MacSafeUpdate, MacOfficialSources, type MacStartupRecovery } from "./macos-safe-update";
 
 type Progress = (progress: MaiBotModuleUpdateProgress) => void;
 type DeploymentPython = Pick<PythonDependencyManager, "ensurePythonEnvironment" | "installMaiBot" | "execute">;
@@ -16,18 +20,30 @@ const INSTANCE_STATE = ["config", "data", "plugins"] as const;
 export class MaiBotDeploymentManager {
   private pending?: Promise<ModuleUpdateResult>;
   private controller?: AbortController;
+  private activatingGeneration?: string;
   constructor(private readonly paths: RuntimePaths, private readonly sources?: SourceSettingsManager,
-    private readonly createEnvironment: (paths: RuntimePaths) => DeploymentPython = (paths) => new PythonDependencyManager(paths, sources, true)) {}
+    private readonly createEnvironment?: (paths: RuntimePaths) => DeploymentPython) {}
+
+  private get safeMac(): MacSafeUpdate | undefined {
+    return process.platform === "darwin" && !this.createEnvironment ? new MacSafeUpdate(this.paths) : undefined;
+  }
+  async recoverSafeUpdate(): Promise<MacStartupRecovery[]> { return await this.safeMac?.recover() ?? []; }
 
   isPackageMode(): boolean { return isMaiBotPackageMode(this.paths); }
   getState(): MaiBotDeployment | undefined { return this.paths.maibotDevMode === "source" ? undefined : readMaiBotDeployment(this.paths.maibotRoot); }
-  getPython(): PythonDependencyManager { return new PythonDependencyManager(this.paths, this.sources); }
+  getPython(): PythonDependencyManager { return new PythonDependencyManager(this.paths, process.platform === "darwin" ? new MacOfficialSources(this.paths) : this.sources); }
 
   async ensureInstalled(onProgress?: Progress): Promise<void> {
     if (!this.isPackageMode()) return;
+    if (process.platform === "darwin") {
+      const problem = persistenceProblem(this.paths.maibotRoot, this.activatingGeneration);
+      if (problem) throw new Error(`${problem}\n请重新打开 App 选择修复。原配置、聊天数据和旧环境将保留。`);
+    }
     await this.recoverInterruptedInstall();
     if (this.getState()) {
+      recordDeploymentEvent(this.paths, "reuse", { generation: this.getState()!.generation });
       const root = this.paths.maibotRoot;
+      if(this.getState()!.workspace)return; // Never run legacy init against a Host workspace.
       if (!existsSync(join(root, "config", "bot_config.toml")) || !existsSync(join(root, "config", "model_config.toml"))) {
         await this.getPython().execute(["-I", "-m", "src.cli.tool", "init", "--directory", root]);
       }
@@ -38,8 +54,19 @@ export class MaiBotDeploymentManager {
       onProgress?.({ phase: "preparing", percent: 2, label: "正在查询 MaiBot 最新正式版", updatedAt: Date.now() });
       // listMaiBotVersions already applies PEP 440 ordering and Python compatibility checks.
       const packages = await this.getPython().listMaiBotVersions();
-      const latest = packages.versions.find((item) => !item.isPrerelease && !item.isDev);
-      if (!latest) throw new Error("当前 Python 包源没有兼容的 MaiBot 正式版，请检查包源设置后重试");
+      const approved = this.safeMac ? await new MacCompatibilityPolicy(this.paths).reviewedForFreshInstall() : undefined;
+      const latest = packages.versions.find(item => {
+        if (item.isPrerelease || item.isDev) return false;
+        if (!approved) return true;
+        // An unreviewed release can still be tried explicitly in a candidate.
+        // Automatic setup needs a shipped or signed target that permits this instance.
+        if (!approved.targets[item.version]) return false;
+        try {
+          assertMacUpdatePath(approved, item.version, undefined, this.paths);
+          return true;
+        } catch { return false; }
+      });
+      if (!latest) throw new Error(approved ? "当前官方来源没有适合本实例首次安装的兼容正式版，请检查启动器更新后重试" : "当前 Python 包源没有兼容的 MaiBot 正式版，请检查包源设置后重试");
       version = latest.version;
     } catch (error) {
       onProgress?.({ phase: "failed", percent: 2, label: "查询 MaiBot 正式版失败", detail: String(error), updatedAt: Date.now() });
@@ -54,12 +81,15 @@ export class MaiBotDeploymentManager {
     return true;
   }
 
-  install(version: string, onProgress?: Progress): Promise<ModuleUpdateResult> {
+  install(version: string, onProgress?: Progress, deferActivation = false): Promise<ModuleUpdateResult> {
     if (this.paths.maibotDevMode === "source") throw new Error("源码调试模式不安装 PyPI 核心，请使用 bun run dev:pypi 测试安装版");
-    if (this.pending) throw new Error("MaiBot 安装或更新正在进行，请稍后重试");
+    if (this.pending || this.activatingGeneration) throw new Error("MaiBot 安装或更新启动验证正在进行，请稍后重试");
     const controller = new AbortController();
     this.controller = controller;
-    this.pending = this.installIntoNewEnvironment(version, controller.signal, onProgress).finally(() => {
+    this.pending = (this.safeMac?.install(version, controller.signal, onProgress, deferActivation) ?? this.installIntoNewEnvironment(version, controller.signal, onProgress)).then(result => {
+      if (deferActivation && result.changed && result.before) this.activatingGeneration = this.getState()?.generation;
+      return result;
+    }).finally(() => {
       this.pending = undefined;
       this.controller = undefined;
     });
@@ -80,12 +110,13 @@ export class MaiBotDeploymentManager {
     await this.recoverInterruptedInstall();
     const before = this.getState();
     const generation = randomUUID();
+    recordDeploymentEvent(this.paths, "install-start", { generation, version });
     const root = this.paths.maibotRoot;
     // Migration never checks out a branch or modifies Git metadata/source files.
     const sourceInstance = !before && existsSync(join(root, "bot.py"));
     const environment = maiBotEnvironmentRoot(root, generation);
     const snapshot = join(root, ".onekey", "snapshots", generation);
-    const python = this.createEnvironment({ ...this.paths, pythonEnvRoot: environment });
+    const python = this.createEnvironment?.({ ...this.paths, pythonEnvRoot: environment }) ?? new PythonDependencyManager({ ...this.paths, pythonEnvRoot: environment }, this.sources, true);
     const output: string[] = [];
     let stage = "准备独立 Python 环境";
     let lastPercent = 0;
@@ -160,6 +191,7 @@ export class MaiBotDeploymentManager {
         installedAt: Date.now(), snapshot: generation,
         previous: before ? { mode: "pypi", generation: before.generation, packageVersion: before.packageVersion }
           : sourceInstance ? { mode: "source" } : undefined });
+      recordDeploymentEvent(this.paths, "install-committed", { generation, version: actual });
       await rm(this.pendingFile(), { force: true }).catch(() => undefined);
       await this.pruneUnusedGenerations().catch((error) => emit("switching", 98, "旧环境清理未完成", String(error)));
       emit("completed", 100, "MaiBot 安装完成", `${before?.packageVersion ?? (sourceInstance ? "源码实例" : "未安装")} → ${actual}`);
@@ -195,11 +227,14 @@ export class MaiBotDeploymentManager {
 
   private async cleanupFailedInstall(environment: string): Promise<void> {
     await rm(this.pendingFile(), { force: true });
+    // macOS Alpha keeps failed generations for explicit recovery/diagnosis.
+    if (process.platform === "darwin") return;
     // Windows may briefly retain executable handles after the installer exits.
     await rm(environment, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 
   private async pruneUnusedGenerations(): Promise<void> {
+    if (process.platform === "darwin") return;
     const current = this.getState();
     if (!current) return;
     const root = await realpath(this.paths.maibotRoot);
@@ -227,7 +262,7 @@ export class MaiBotDeploymentManager {
     const environment = maiBotEnvironmentRoot(this.paths.maibotRoot, pending.generation);
     if (this.getState()?.generation !== pending.generation) {
       await this.restoreSnapshot(pending.generation);
-      await rm(environment, { recursive: true, force: true });
+      if (process.platform !== "darwin") await rm(environment, { recursive: true, force: true });
     }
     await rm(this.pendingFile());
   }
@@ -261,8 +296,10 @@ export class MaiBotDeploymentManager {
     await rm(transaction, { recursive: true, force: true }).catch(() => undefined);
   }
 
-  async rollback(): Promise<void> {
+  async confirmActivation(): Promise<void> { await this.safeMac?.confirmActivation(); this.activatingGeneration = undefined; }
+  async rollback(reason?: string): Promise<void> {
     if (this.pending) throw new Error("MaiBot 安装或更新正在进行");
+    if (this.getState()?.updateTransaction && this.safeMac) { await this.safeMac.rollback(reason); this.activatingGeneration = undefined; return; }
     const current = this.getState();
     if (!current?.previous || !current.snapshot) throw new Error("没有可恢复的 MaiBot 环境");
     if (current.previous.mode === "pypi" && !existsSync(maiBotEnvironmentRoot(this.paths.maibotRoot, current.previous.generation))) {

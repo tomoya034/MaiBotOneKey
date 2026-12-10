@@ -10,13 +10,14 @@ import { prepareDevPythonEnvironment } from "./prepare-python-environment";
 async function main(): Promise<void> {
   const workspaceRoot = resolve(import.meta.dir, "../..");
   const options = parseDevLaunchOptions(process.argv.slice(2), workspaceRoot);
-  const instances = process.env[DEV_INSTANCES_ENV] === "1";
+  const instances = options.instances || process.env[DEV_INSTANCES_ENV] === "1";
   if (instances && options.mode !== "pypi") throw new Error("多实例测试仅支持 PyPI 启动模式。");
   if (options.help) {
-    console.log("bun run dev:pypi [--dry-run]\nbun run dev:source [--source <源码目录>] [--dry-run]\nbun run dev:source:webui [--source <源码目录>] [--dry-run]");
+    console.log("bun run dev [--instances] [--dry-run]\nbun run dev:pypi [--instances] [--dry-run]\nbun run dev:source [--source <源码目录>] [--dry-run]\nbun run dev:source:webui [--source <源码目录>] [--dry-run]");
     return;
   }
   const env = { ...process.env, [DEV_MODE_ENV]: options.mode };
+  env[DEV_INSTANCES_ENV] = instances ? "1" : "0";
   delete env[DEV_RESUME_INSTANCE_ENV];
   delete env.ELECTRON_RUN_AS_NODE;
   delete env[DEV_SOURCE_ENV];

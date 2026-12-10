@@ -1,6 +1,6 @@
 import { QQ_OFFICIAL_ADAPTER_PLUGIN_ID } from "../../shared/qq-official-adapter";
 import type { ProtocolConnection } from "./protocol-backend-manager";
-import { webuiSessionCookie } from "./local-chat-adapter";
+import { webuiSessionCookie } from "./webui-session";
 
 const ONEBOT_ADAPTER_ID = "maibot-team.snowluma-adapter";
 export type ManagedAdapter = "onebot" | "official";

@@ -1,14 +1,17 @@
 import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { EventEmitter } from "node:events";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
-import type { RuntimePaths } from "../../src/shared/contracts";
+import type { MaiBotInstanceStatus, RuntimePaths } from "../../src/shared/contracts";
 import { MaiBotDeploymentManager } from "../../src/main/services/maibot-deployment-manager";
 import { InitManager } from "../../src/main/services/init-manager";
 import { ServiceManager } from "../../src/main/services/service-manager";
+import { MaiBotHostCommand } from "../../src/main/services/maibot-host-command";
+import { hasManagedArchiveBoundary } from "../../src/main/security-policy";
 import { ModuleUpdater } from "../../src/main/services/module-updater";
 import { activePythonEnvironmentRoot, deploymentFile, isMaiBotPackageMode, MAIBOT_BUNDLED_AGREEMENTS_VERSION, maiBotEnvironmentRoot, readMaiBotDeployment } from "../../src/main/services/maibot-deployment-state";
 
@@ -28,7 +31,7 @@ async function fixture(source = false, failure?: "download" | "dependencies" | "
   const commands: string[][] = [];
   const manager = new MaiBotDeploymentManager(paths, undefined, (staged) => ({
     async ensurePythonEnvironment() {
-      await mkdir(staged.pythonEnvRoot, { recursive: true });
+      await mkdir(join(staged.pythonEnvRoot, "bin"), { recursive: true });
       await writeFile(join(staged.pythonEnvRoot, "python.exe"), "test executable");
       await writeFile(join(staged.pythonEnvRoot, "maibot-python-env.json"), JSON.stringify({ version: 1 }));
       return [staged.pythonEnvRoot];
@@ -36,7 +39,8 @@ async function fixture(source = false, failure?: "download" | "dependencies" | "
     async installMaiBot(version, requirements, _onOutput, signal, _constraints, onPhase) {
       installedVersion = version;
       onPhase?.("core");
-      expect(requirements).toContain(join(instance, "plugins/example", "requirements.txt"));
+      if (existsSync(join(instance, "plugins/example", "requirements.txt"))) expect(requirements).toContain(join(instance, "plugins/example", "requirements.txt"));
+      else expect(requirements).toEqual([]);
       signal?.throwIfAborted();
       if (failure === "download") throw new Error("download failed");
       onPhase?.("dependencies");
@@ -56,7 +60,9 @@ async function fixture(source = false, failure?: "download" | "dependencies" | "
           await writeFile(join(instance, "config", "model_config.toml"), "partial model");
           throw new Error("init failed");
         }
+        await mkdir(join(instance, "config"), { recursive: true });
         await writeFile(join(instance, "config", "model_config.toml"), "generated model");
+        if (!existsSync(join(instance, "config", "bot_config.toml"))) await writeFile(join(instance, "config", "bot_config.toml"), "generated bot");
       }
       return args.includes("freeze") ? ["maibot==" + installedVersion] : [];
     },
@@ -70,10 +76,104 @@ test("fresh instances use PyPI; source directories remain source until migration
   expect(isMaiBotPackageMode(source.paths)).toBe(false);
   const manifest = JSON.parse(await readFile("resources/maibot-package/package.json", "utf8"));
   expect(manifest.agreements_version).toBe(MAIBOT_BUNDLED_AGREEMENTS_VERSION);
+  expect(manifest.source).toBe(`https://pypi.org/project/maibot/${manifest.agreements_version}/`);
+  for (const name of ["EULA.md", "PRIVACY.md"]) {
+    const bytes = await readFile(join("resources/maibot-package", name));
+    expect(createHash("sha256").update(bytes).digest("hex")).toBe(manifest.agreements_sha256[name]);
+  }
+});
+
+test("host capability comes from Core help, and control passes exactly one Bot ID", async () => {
+  const legacy = await fixture(true);
+  const current = await fixture(true);
+  // Match the canonical paths used by the real Mac registry, including /var aliases.
+  legacy.instance = legacy.paths.maibotRoot = await realpath(legacy.instance);
+  current.instance = current.paths.maibotRoot = await realpath(current.instance);
+  const python = execFileSync(process.platform === "darwin" ? "/usr/bin/python3" : "python", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).trim();
+  const legacyCommand = new MaiBotHostCommand(legacy.paths, () => python);
+  const host = new MaiBotHostCommand(current.paths, () => python);
+  expect(await legacyCommand.detect()).toBe("legacy");
+  const legacyCli = join(legacy.instance, "src", "cli");
+  await mkdir(legacyCli, { recursive: true });
+  await writeFile(join(legacyCli, "tool.py"), [
+    "import argparse",
+    "parser = argparse.ArgumentParser()",
+    "parser.add_subparsers().add_parser('status')",
+    "parser.parse_args()",
+  ].join("\n"));
+  expect(await legacyCommand.detect()).toBe("legacy");
+  const cli = join(current.instance, "src", "cli");
+  await mkdir(cli, { recursive: true });
+  await writeFile(join(cli, "tool.py"), [
+    "import json, os, sys",
+    "assert sys.dont_write_bytecode if sys.platform == 'darwin' else True",
+    "assert os.path.realpath(os.environ.get('MAIBOT_INSTANCE_DIR', '')) == os.getcwd() if sys.platform == 'darwin' else True",
+    "args = sys.argv[1:]",
+    "if args == ['run', '--help']:",
+    "    print('usage: maibot run [--host-only]')",
+    "elif args[:2] == ['host', 'status']:",
+    "    print(json.dumps([{'bot_id': 'first', 'name': 'First', 'status': 'stopped'},",
+    "                      {'bot_id': 'second', 'name': 'Second', 'status': 'migrating'},",
+    "                      {'bot_id': 'third', 'name': 'Third', 'status': 'exited'}]))",
+    "else:",
+    "    assert args[:2] in (['host', 'start'], ['host', 'stop'])",
+    "    assert args[2:] == ['--directory', os.getcwd(), '--bot-id', 'second']",
+    "    status = 'running' if args[1] == 'start' else 'stopped'",
+    "    print(json.dumps({'bot_id': 'second', 'name': 'Second', 'status': status}))",
+  ].join("\n"));
+  expect(await host.detect()).toBe("host");
+  expect(host.launchCommand().slice(-4)).toEqual(["run", "--host-only", "--directory", current.instance]);
+  expect((await host.status()).map((instance) => [instance.id, instance.status])).toEqual([["first", "stopped"], ["second", "starting"], ["third", "stopped"]]);
+  expect((await host.control("start", "second")).status).toBe("running");
+  expect((await host.control("stop", "second")).status).toBe("stopped");
+});
+
+test("launcher actions control the selected worker without stopping the new host, and still control old processes", async () => {
+  const { paths } = await fixture(true);
+  Object.assign(paths, { runtimeRoot: join(paths.installRoot, "runtime"), bundledModulesRoot: join(paths.installRoot, "bundled"),
+    logsRoot: join(paths.installRoot, "logs"), napcatRoot: join(paths.installRoot, "napcat"), snowlumaRoot: join(paths.installRoot, "snowluma") });
+  const services = new ServiceManager(paths, new InitManager(paths), { append() {}, getServiceLogPath: () => "test.log" } as any,
+    Object.assign(new EventEmitter(), { list: () => [] }) as any);
+  const host = services["hostClient"];
+  const workers: MaiBotInstanceStatus[] = [
+    { id: "first", name: "First", status: "running" },
+    { id: "second", name: "Second", status: "stopped" },
+  ];
+  const controls: string[] = [];
+  host.detect = async () => "host";
+  host.status = async () => workers.map((worker) => ({ ...worker }));
+  host.control = async (action, id) => {
+    controls.push(`${action}:${id}`);
+    const worker = workers.find((item) => item.id === id)!;
+    worker.status = action === "stop" ? "stopped" : "running";
+    return { ...worker };
+  };
+  services["areReadyPortsOpen"] = async () => true;
+  services["states"].set("maibot", { managed: true, hostOnly: true, status: "running", health: "ready" });
+  try {
+    await services.detectMaiBotLaunchMode();
+    services.selectMaiBotInstance("second");
+    await expect(services.runLauncherAction("maibot", "start", "first")).rejects.toThrow("实例已切换");
+    const started = await services.runLauncherAction("maibot", "start", "second");
+    expect(started.maibotHost?.instance?.status).toBe("running");
+    const stopped = await services.runLauncherAction("maibot", "stop", "second");
+    expect(stopped.status).toBe("running");
+    expect(stopped.maibotHost?.instance?.status).toBe("stopped");
+    expect(workers[0].status).toBe("running");
+    expect(controls).toEqual(["start:second", "stop:second"]);
+
+    host.detect = async () => "legacy";
+    const oldProcess = { ...stopped, maibotHost: undefined, status: "stopped" as const };
+    services.stop = async (id) => { expect(id).toBe("maibot"); return oldProcess; };
+    expect(await services.runLauncherAction("maibot", "stop")).toBe(oldProcess);
+  } finally { services.dispose(); }
 });
 
 test("first installation selects the latest compatible stable package and later starts do not query or upgrade", async () => {
-  const { manager } = await fixture();
+  const { manager, instance } = await fixture();
+  await rm(join(instance, "config"), { recursive: true });
+  await rm(join(instance, "data"), { recursive: true });
+  await rm(join(instance, "plugins"), { recursive: true });
   let queries = 0;
   manager.getPython = () => ({
     async listMaiBotVersions() {
@@ -98,6 +198,9 @@ test("first installation selects the latest compatible stable package and later 
 for (const failure of ["offline", "prereleases-only", "empty"] as const) {
   test(`first installation with ${failure} never falls back to a fixed or prerelease version`, async () => {
     const { manager, instance, commands } = await fixture();
+    await rm(join(instance, "config"), { recursive: true });
+    await rm(join(instance, "data"), { recursive: true });
+    await rm(join(instance, "plugins"), { recursive: true });
     manager.getPython = () => ({
       async listMaiBotVersions() {
         if (failure === "offline") throw new Error("index offline");
@@ -292,20 +395,20 @@ test("corrupt or escaping deployment records never fall back silently", async ()
   }
 });
 
-test("successful installs retain only the current and previous managed environments", async () => {
+test("macOS retains old generations for recovery; Windows keeps its existing pruning policy", async () => {
   const { instance, manager } = await fixture();
   await manager.install("1.3.8"); const first = manager.getState()!;
   await manager.install("1.3.9"); const second = manager.getState()!;
   await manager.install("1.3.10"); const third = manager.getState()!;
-  expect(existsSync(maiBotEnvironmentRoot(instance, first.generation))).toBe(false);
+  expect(existsSync(maiBotEnvironmentRoot(instance, first.generation))).toBe(process.platform === "darwin");
   expect(existsSync(maiBotEnvironmentRoot(instance, second.generation))).toBe(true);
   expect(existsSync(maiBotEnvironmentRoot(instance, third.generation))).toBe(true);
-  expect(existsSync(join(instance, ".onekey", "snapshots", first.generation))).toBe(false);
+  expect(existsSync(join(instance, ".onekey", "snapshots", first.generation))).toBe(process.platform === "darwin");
   await manager.rollback();
   expect(manager.getState()!.packageVersion).toBe("1.3.9");
 });
 
-test("an interrupted initializer is recovered from its snapshot before the next install", async () => {
+test("macOS interrupted initialization requires explicit recovery; explicit install restores the snapshot", async () => {
   const { instance, manager } = await fixture();
   await manager.install("1.3.8");
   const current = manager.getState()!;
@@ -316,6 +419,11 @@ test("an interrupted initializer is recovered from its snapshot before the next 
   await writeFile(join(snapshot, "snapshot.json"), JSON.stringify({ present: ["config", "data", "plugins"] }));
   await writeFile(join(instance, "config", "bot_config.toml"), "interrupted config");
   await writeFile(join(instance, ".onekey", "pending.json"), JSON.stringify({ generation: interrupted }));
+  if (process.platform === "darwin") {
+    await expect(manager.ensureInstalled()).rejects.toThrow("上次安装未完成");
+    expect(await readFile(join(instance, "config", "bot_config.toml"), "utf8")).toBe("interrupted config");
+    await (manager as any).recoverInterruptedInstall();
+  }
   await manager.ensureInstalled();
   expect(await readFile(join(instance, "config", "bot_config.toml"), "utf8")).toBe("original config");
   expect(manager.getState()!.generation).toBe(current.generation);
@@ -336,4 +444,26 @@ test("startup notice can be dismissed with missing documents and stays dismissed
   expect((await new InitManager(paths).getAgreementState()).isDismissed).toBe(true);
   await writeFile(join(paths.userDataRoot, "agreement.json"), JSON.stringify({ version: 1, hashes: { eula: "old" } }));
   expect((await new InitManager(paths).getAgreementState()).isDismissed).toBe(true);
+});
+
+test("Mac Host-only and internal full-start commands keep the same protected transfer entry", async () => {
+  const { paths } = await fixture(true);
+  Object.assign(paths, { runtimeRoot: join(paths.installRoot, "runtime"), bundledModulesRoot: join(paths.installRoot, "bundled"),
+    logsRoot: join(paths.installRoot, "logs"), napcatRoot: join(paths.installRoot, "napcat"), snowlumaRoot: join(paths.installRoot, "snowluma") });
+  const services = new ServiceManager(paths, new InitManager(paths), { append() {}, getServiceLogPath: () => "test.log" } as any,
+    Object.assign(new EventEmitter(), { list: () => [] }) as any);
+  const entry = join(paths.runtimeRoot, "../macos-update/host-entry.py");
+  services["isMacWorkspace"] = () => true;
+  services["hostClient"].launchCommand = () => { throw Error("must not bypass the Mac entry"); };
+  try {
+    const definition = services["getDefinition"]("maibot");
+    const hostOnly = services["resolveHostStartCommand"](definition);
+    expect(hostOnly.command?.slice(-3)).toEqual([entry, "--host-only", paths.maibotRoot]);
+    expect(hostOnly.requiredPaths).toContain(entry);
+    expect(hasManagedArchiveBoundary({ managed: true, command: hostOnly.command }, entry)).toBe(true);
+    const fullStart = await definition.buildDefaultCommand!();
+    expect(fullStart).toEqual(hostOnly.command!.filter(argument => argument !== "--host-only"));
+    expect(hasManagedArchiveBoundary({ managed: true, command: fullStart }, entry)).toBe(true);
+    expect(hasManagedArchiveBoundary({ managed: true, command: [fullStart[0], "-m", "src.cli.tool", "run"] }, entry)).toBe(false);
+  } finally { services["isMacWorkspace"] = () => false; services.dispose(); }
 });

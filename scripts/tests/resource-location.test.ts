@@ -3,7 +3,7 @@ import { InitManager } from "../../src/main/services/init-manager";
 import { ServiceManager } from "../../src/main/services/service-manager";
 import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, mkdir, open, readFile, readdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, open, readFile, readdir, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { ResourceLocationManager } from "../../src/main/services/resource-location-manager";
@@ -14,7 +14,7 @@ const fixtures: Array<{ root: string; manager: ResourceLocationManager }> = [];
 afterEach(async () => {
   for (const { root, manager } of fixtures.splice(0)) {
     manager.release();
-    const target = resolve(root), base = resolve(tmpdir());
+    const target = resolve(root), base = await realpath(tmpdir());
     if (!target.startsWith(join(base, "maibot-resource-test-"))) throw new Error("Unexpected test cleanup path");
     await rm(target, { recursive: true, force: true });
   }
@@ -28,7 +28,7 @@ async function component(path: string, key: RuntimeResourcePathKey) {
   } else { await writeFile(join(path, "index.js"), "napcat entry"); await writeFile(join(path, "node.exe"), "runtime"); }
 }
 async function fixture(lowSpace = false) {
-  const root = await mkdtemp(join(tmpdir(), "maibot-resource-test-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "maibot-resource-test-")));
   const paths = {
     installRoot: root, userDataRoot: join(root, "settings"), defaultResourceRoot: join(root, "settings"), bundledModulesRoot: join(root, "templates"), runtimeRoot: join(root, "runtime"), pythonEnvRoot: join(root, "python-env"), logsRoot: join(root, "settings", "logs"),
     defaultMaibotRoot: join(root, "instances", "MaiBot"), maibotRoot: join(root, "instances", "MaiBot"), defaultNapcatRoot: join(root, "instances", "NapCat"), napcatRoot: join(root, "instances", "NapCat"), defaultSnowlumaRoot: join(root, "instances", "SnowLuma"), snowlumaRoot: join(root, "instances", "SnowLuma"),

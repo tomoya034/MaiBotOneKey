@@ -185,7 +185,9 @@ export function MillenniumComputer({
 export function MillenniumStatusPanel({
   phase,
   title,
+  detail,
   busy,
+  hostOnly = false,
   onStart,
   onStop,
   onOpenTerminal,
@@ -194,7 +196,9 @@ export function MillenniumStatusPanel({
 }: {
   phase: MillenniumServicePhase;
   title: string;
+  detail?: string;
   busy: boolean;
+  hostOnly?: boolean;
   onStart?: () => void;
   onStop?: () => void;
   onOpenTerminal?: () => void;
@@ -229,7 +233,7 @@ export function MillenniumStatusPanel({
     primary = (
       <Button className={primaryClassName} disabled={busy || !handleStart} onClick={handleStart}>
         {busy ? <Loader2 className="animate-spin" /> : phase === "error" ? <RotateCcw /> : <Play />}
-        {phase === "error" ? "重新启动" : "启动麦麦"}
+        {hostOnly ? "启动宿主" : phase === "error" ? "重新启动" : "启动麦麦"}
       </Button>
     );
   } else if (transitioning) {
@@ -268,7 +272,7 @@ export function MillenniumStatusPanel({
     secondaryKeys.push(
       <Button disabled={busy} key="stop" onClick={onStop} variant="outline">
         <Square />
-        停止
+        {hostOnly ? "关闭宿主" : "停止"}
       </Button>,
     );
   }
@@ -311,6 +315,7 @@ export function MillenniumStatusPanel({
             <h3 id="mil-launch-title">{title}</h3>
             <i aria-hidden className="mil-launch-grip" />
           </div>
+          {detail ? <div role="alert" className="max-w-full whitespace-pre-wrap break-words px-4 pt-3 text-sm text-[var(--mil-danger)]">{detail}<p className="mt-2">请查看终端运行日志；修正问题后重启，或停止 Core 并从更新管理恢复上一配对版本。</p></div> : null}
           <div className="mil-launch-body">
             <div aria-live="polite" className="mil-launch-readout">
               <div className="mil-launch-status">

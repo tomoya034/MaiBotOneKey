@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { EventEmitter } from "node:events";
@@ -12,15 +12,21 @@ import { ProtocolBackendManager } from "../../src/main/services/protocol-backend
 import type { LauncherInstance, RuntimePaths } from "../../src/shared/contracts";
 
 const roots: string[] = [];
-afterEach(() => { for (const root of roots.splice(0)) { if (!resolve(root).startsWith(join(resolve(tmpdir()), "onekey-shared-protocols-"))) throw new Error("Unexpected cleanup target"); rmSync(root, { recursive: true, force: true }); } });
+afterEach(() => { for (const root of roots.splice(0)) { if (!resolve(root).startsWith(join(realpathSync(tmpdir()), "onekey-shared-protocols-"))) throw new Error("Unexpected cleanup target"); rmSync(root, { recursive: true, force: true }); } });
 function fixture() {
-  const root = mkdtempSync(join(tmpdir(), "onekey-shared-protocols-")); roots.push(root);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "onekey-shared-protocols-"))); roots.push(root);
   const registry = new InstanceRegistry(join(root, "launcher"));
   const legacy = join(root, "legacy"); mkdirSync(legacy);
   writeFileSync(join(legacy, "qq-backend.json"), JSON.stringify({ backend: "snowluma" }));
   writeFileSync(join(legacy, "message-platform.json"), JSON.stringify({ version: 1, accounts: { snowluma: "12345678" } }));
   const first = registry.initialize(legacy, legacy).instances[0];
   const second = registry.create({ name: "second", mode: "new", paths: { maibot: join(root, "second-maibot") } }, []).instances[1];
+  const installed = registry.effective(first);
+  mkdirSync(installed.napcat, { recursive: true });
+  writeFileSync(join(installed.napcat, "index.js"), "synthetic existing client");
+  writeFileSync(join(installed.napcat, "node.exe"), "synthetic existing runtime");
+  mkdirSync(installed.snowluma, { recursive: true });
+  writeFileSync(join(installed.snowluma, "index.mjs"), "synthetic existing client");
   const runtime = (item: LauncherInstance): RuntimePaths => {
     const shared = readSharedProtocols(registry.root)!;
     const paths = registry.effective(item);
@@ -69,7 +75,7 @@ test("failed shared directory switch rolls back the central path as well as the 
 });
 
 test("legacy multi-component indexes adopt the active binding once and preserve the original index", () => {
-  const root = mkdtempSync(join(tmpdir(), "onekey-shared-protocols-")); roots.push(root);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "onekey-shared-protocols-"))); roots.push(root);
   const registry = new InstanceRegistry(join(root, "launcher")); mkdirSync(registry.root);
   const first = { id: "a", name: "a", settingsRoot: join(root, "settings-a"), resourceRoot: join(root, "data-a"), paths: componentDefaults(join(root, "data-a")) };
   const second = { id: "b", name: "b", settingsRoot: join(root, "settings-b"), resourceRoot: join(root, "data-b"), paths: componentDefaults(join(root, "data-b")) };

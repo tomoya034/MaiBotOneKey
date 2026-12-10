@@ -1,7 +1,8 @@
 import { startupLogs } from "@/lib/startup-logs";
+import { corePortConflict, serviceFailureDetail } from "@/lib/service-health-presentation";
+import { retainHostDashboardSession } from "@/lib/host-dashboard-session";
 import { requestMessagePlatformGuide } from "@/lib/message-platform-guide";
 import {
-  ChevronDown,
   Fish,
   FolderOpen,
   Info,
@@ -9,13 +10,11 @@ import {
   Loader2,
   Play,
   Settings,
-  Square,
   TerminalSquare,
   Unplug,
   X,
 } from "lucide-react";
 import { type CSSProperties, type FocusEvent, type PointerEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { DropdownMenu as DropdownMenuPrimitive } from "radix-ui";
 import { toast } from "sonner";
 import type {
   DesktopSnapshot,
@@ -24,10 +23,12 @@ import type {
   WindowState,
   WindowResizeEdge,
 } from "@shared/contracts";
+import { QQ_OFFICIAL_ADAPTER_PLUGIN_ID } from "@shared/qq-official-adapter";
 import { getDesktopSnapshot, validateDesktopSnapshot } from "@/lib/desktop-api";
 import { useAppearance, usesRetroStructure } from "@/lib/use-appearance";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogHeader } from "@/components/ui/dialog";
 import { DependencyPreparationNotice } from "./DependencyPreparationNotice";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
@@ -45,7 +46,9 @@ import { SettingsStatusPanel } from "./SettingsStatusPanel";
 import { StartupAgreementPage } from "./StartupAgreementPage";
 import { TerminalPanel } from "./TerminalPanel";
 import { Titlebar } from "./Titlebar";
-import { WebviewPanel } from "./WebviewPanel";
+import { ServiceStatusPill } from "./ServiceStatusPill";
+import { WebviewPanel, type WebviewControls } from "./WebviewPanel";
+import type { WebuiLayout } from "@/lib/webui-host-message";
 
 function isServiceProcessActive(service: ServiceDescriptor): boolean {
   return service.managed || service.status === "starting" || service.status === "running" || service.status === "stopping";
@@ -53,8 +56,6 @@ function isServiceProcessActive(service: ServiceDescriptor): boolean {
 
 const MAIBOT_DEFAULT_WEBUI_URL = "http://127.0.0.1:8001";
 const MAIBOT_CHAT_WEBUI_PATH = "/chat/embed";
-const toolbarMenuItemClassName =
-  "flex cursor-default select-none items-center gap-2 rounded-sm px-2 py-1.5 text-xs outline-none transition-colors focus:bg-accent focus:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50";
 const retroTopActionIconClassName =
   "[&_svg]:fill-none [&_svg]:stroke-[3] [&_svg]:[stroke-linecap:square] [&_svg]:[stroke-linejoin:miter]";
 const tabPageTransitionClassName =
@@ -82,9 +83,11 @@ interface WebviewEntryTarget {
   targetUrl: string;
 }
 
-function pluginConfigWebuiPath(pluginId: string): string {
+function pluginConfigWebuiPath(pluginId: string, platform: DesktopSnapshot["platform"] | undefined): string {
   const params = new URLSearchParams({ plugin: pluginId });
-  const path = pluginId === "maibot-team.snowluma-adapter" ? "/adapter-management" : "/plugin-config";
+  const isAdapter = pluginId === "maibot-team.snowluma-adapter"
+    || (platform === "darwin" && pluginId === QQ_OFFICIAL_ADAPTER_PLUGIN_ID);
+  const path = isAdapter ? "/adapter-management" : "/plugin-config";
   return `${path}?${params.toString()}`;
 }
 
@@ -179,6 +182,9 @@ function WindowResizeHandles(): React.JSX.Element {
     void window.maibotDesktop?.window.finishResize();
   }, []);
 
+  // Cocoa provides native edge resizing for the opaque Mac window. Keep the
+  // upstream pointer handles for the transparent, non-resizable Windows shell.
+  if (window.maibotDesktop?.platform === "darwin") return <></>;
   return (
     <div aria-hidden className="pointer-events-none fixed inset-0 z-[80]">
       {resizeHandles.map((handle) => (
@@ -316,6 +322,7 @@ function MaiBotWebuiStatusPanel({
   const pluginContext = context === "plugins";
   const [showWebUiUnavailable, setShowWebUiUnavailable] = useState(false);
   const webUiUnreachable = status === "running" && health === "unreachable";
+  const failureDetail = serviceFailureDetail(service);
 
   useEffect(() => {
     if (!webUiUnreachable) {
@@ -369,7 +376,7 @@ function MaiBotWebuiStatusPanel({
         : status === "starting"
           ? "booting"
           : status === "running"
-            ? showWebUiUnavailable ? "unreachable" : "linking"
+            ? failureDetail || showWebUiUnavailable ? "unreachable" : "linking"
             : status === "stopping"
               ? "stopping"
               : "error";
@@ -381,8 +388,10 @@ function MaiBotWebuiStatusPanel({
         onOpenTerminal={onOpenTerminal}
         onStart={service ? () => onStart(service.id) : undefined}
         onStop={service && onStop ? () => onStop(service.id) : undefined}
+        hostOnly={Boolean(service?.maibotHost)}
         phase={phase}
-        title={title}
+        title={webUiUnreachable ? "Core 健康检查未通过" : title}
+        detail={failureDetail}
       />
     );
   }
@@ -397,8 +406,9 @@ function MaiBotWebuiStatusPanel({
           : null}
 
         <h3 className={cn(retro ? "mt-4" : "mt-0", "text-[34px] font-black leading-tight tracking-[0.02em] text-[var(--retro-ink,var(--foreground))]")}>
-          {title}
+          {webUiUnreachable ? "Core 健康检查未通过" : title}
         </h3>
+        {failureDetail ? <div role="alert" className="mt-4 max-w-full whitespace-pre-wrap break-words text-sm text-destructive">{failureDetail}<p className="mt-2">请查看终端运行日志；修正问题后重启，或停止 Core 并从更新管理恢复上一配对版本。</p></div> : null}
 
         <div className="my-7 flex w-full items-center gap-3 text-[var(--retro-ink-soft,var(--muted-foreground))]">
           <span className="size-2.5 rounded-full bg-current opacity-70" />
@@ -425,7 +435,7 @@ function MaiBotWebuiStatusPanel({
                       variant="outline"
                     >
                       {busy ? <Loader2 className="animate-spin" /> : <Play />}
-                      启动
+                      {service.maibotHost ? "启动宿主" : "启动"}
                     </Button>
                     <span>{pluginContext ? "连接插件页面。" : "建立连接并开始使用。"}</span>
                   </>
@@ -495,10 +505,34 @@ export function DesktopShell(): React.JSX.Element {
   const [snapshot, setSnapshot] = useState<DesktopSnapshot | null>(null);
   const [activeTab, setActiveTab] = useState("maibot");
   const [preparing, setPreparing] = useState(() => !readStartupWizardSeen());
+  const [recoveryAvailable, setRecoveryAvailable] = useState(false);
   const [maiBotPageState, setMaiBotPageState] = useState<"loading" | "ready" | "error">("loading");
+  const [hostDashboardSession, setHostDashboardSession] = useState<string>();
   const openMessagePlatformFromWebui = useCallback(() => setActiveTab("message-platform"), []);
-  const [webviewToolbarHost, setWebviewToolbarHost] = useState<HTMLDivElement | null>(null);
-  const [maibotCoreHost, setMaibotCoreHost] = useState<HTMLDivElement | null>(null);
+  const webviewControlsRef = useRef<WebviewControls | null>(null);
+  const [brandColumnWidth, setBrandColumnWidth] = useState<number | undefined>(undefined);
+  const [webuiHomeLocked, setWebuiHomeLocked] = useState(false);
+  const [webuiSidebarCollapsed, setWebuiSidebarCollapsed] = useState(false);
+  const sidebarWidthsRef = useRef({ expanded: 0, collapsed: 68 });
+  const handleWebuiLayout = useCallback((layout: WebuiLayout) => {
+    setBrandColumnWidth(layout.sidebarWidth > 0 ? layout.sidebarWidth : undefined);
+    setWebuiHomeLocked(layout.homeLocked);
+    if (layout.sidebarWidth > 0) {
+      sidebarWidthsRef.current[layout.collapsed ? "collapsed" : "expanded"] = layout.sidebarWidth;
+      setWebuiSidebarCollapsed(layout.collapsed);
+    }
+  }, []);
+  const toggleWebuiSidebar = useCallback(() => {
+    const next = !webuiSidebarCollapsed;
+    const target = sidebarWidthsRef.current[next ? "collapsed" : "expanded"];
+    setWebuiSidebarCollapsed(next);
+    if (target > 0) setBrandColumnWidth(target);
+    webviewControlsRef.current?.setSidebarCollapsed(next);
+  }, [webuiSidebarCollapsed]);
+  const goMaiBotHome = useCallback(() => {
+    setActiveTab("maibot");
+    webviewControlsRef.current?.navigate("/");
+  }, []);
   const [maibotUpdateHost, setMaibotUpdateHost] = useState<HTMLDivElement | null>(null);
   const [maibotWebviewPath, setMaibotWebviewPath] = useState<string | null>("/");
   const [maibotWebviewNavigationRequest, setMaibotWebviewNavigationRequest] = useState(0);
@@ -509,6 +543,7 @@ export function DesktopShell(): React.JSX.Element {
   const [terminalFocusSessionId, setTerminalFocusSessionId] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [maiBotPortSettingsRequest, setMaiBotPortSettingsRequest] = useState(0);
   const retroTabsRef = useRef<HTMLDivElement | null>(null);
   const appearance = useAppearance();
   const useRetroChrome = usesRetroStructure(appearance.mode);
@@ -576,7 +611,11 @@ export function DesktopShell(): React.JSX.Element {
   // Process startup precedes HTTP readiness. Keep the status page until the
   // service is reachable; WebviewPanel then waits for the frontend to render.
   const maibotWebviewAvailable =
-    maibotService?.status === "running" && maibotService.health === "ready";
+    (maibotService?.status === "running" && maibotService.health === "ready") ||
+    Boolean(retainHostDashboardSession(hostDashboardSession, maibotService));
+  useEffect(() => {
+    setHostDashboardSession(previous => retainHostDashboardSession(previous, maibotService));
+  }, [maibotService]);
   const maibotWebviewTarget = useMemo(
     () => maibotWebviewPath
       ? createMaibotWebviewTarget(maibotService?.url ?? MAIBOT_DEFAULT_WEBUI_URL, maibotWebviewPath)
@@ -584,6 +623,7 @@ export function DesktopShell(): React.JSX.Element {
     [maibotService?.url, maibotWebviewPath],
   );
   const qqBackendService = serviceById.get("napcat");
+  const conflictingCorePort = snapshot?.platform === "darwin" ? corePortConflict(maibotService, actionError) : undefined;
   const qqBackendName =
     qqBackendService?.name ?? (snapshot?.initState.qqBackend === "snowluma" ? "SnowLuma" : "NapCat");
   const messagePlatformConfigured = Boolean(
@@ -603,6 +643,18 @@ export function DesktopShell(): React.JSX.Element {
     actionBusy !== null || Boolean(snapshot?.runtimeOperation) ||
     services.some((service) => service.status === "starting" || service.status === "stopping");
   const hasActiveServiceProcess = services.some(isServiceProcessActive);
+  const maibotHostMode = Boolean(maibotService?.maibotHost);
+  const selectedMaiBotInstance = maibotService?.maibotHost?.instance;
+  const primaryServiceActive = maibotHostMode ? selectedMaiBotInstance?.status === "running" : hasActiveServiceProcess;
+  const instanceTransitioning = selectedMaiBotInstance?.status === "starting" || selectedMaiBotInstance?.status === "stopping";
+  const reportMaiBotSelection = useCallback((botId: string | null) => {
+    void window.maibotDesktop?.services.selectMaiBotInstance(botId).catch((error) => setActionError(errorMessage(error)));
+  }, []);
+  const syncMaiBotSelection = useCallback(async () => {
+    if (!maibotHostMode) return;
+    const selected = await webviewControlsRef.current?.readSelectedMaiBotInstance();
+    if (selected !== undefined) await window.maibotDesktop?.services.selectMaiBotInstance(selected);
+  }, [maibotHostMode]);
   const openMaiBotRoot = useCallback(() => {
     const maibotRoot = snapshot?.paths.maibotRoot;
     if (!maibotRoot) {
@@ -620,17 +672,9 @@ export function DesktopShell(): React.JSX.Element {
       setActionBusy(key);
       setActionError(null);
       try {
-        const result = await action();
-        const next = Array.isArray(result) ? result : [result];
-        setSnapshot((current) => {
-          if (!current) return current;
-          const byId = new Map(current.services.map((s) => [s.id, s]));
-          for (const s of next) byId.set(s.id, s);
-          return {
-            ...current,
-            services: current.services.map((s) => byId.get(s.id) ?? s),
-          };
-        });
+        // Lifecycle events keep the UI current while the action runs. The
+        // action's acknowledgement can describe an older intermediate state.
+        await action();
         await refreshSnapshot();
       } catch (error) {
         setActionError(errorMessage(error));
@@ -659,39 +703,52 @@ export function DesktopShell(): React.JSX.Element {
       async () => window.maibotDesktop?.services.stopAll() ?? [],
     );
   }, [runServiceAction]);
-  const runPrimaryServiceAction = useCallback(() => {
-    if (primaryServiceActionTransitioning) {
-      return;
-    }
-    if (hasActiveServiceProcess) {
-      stopAll();
-      return;
-    }
-    startAll();
-  }, [hasActiveServiceProcess, primaryServiceActionTransitioning, startAll, stopAll]);
-  const primaryServiceActionLabel = snapshot?.runtimeOperation ? `正在${snapshot.runtimeOperation}` : primaryServiceActionTransitioning
-    ? actionBusy?.includes(":stop") || actionBusy === "all:stop" || services.some((service) => service.status === "stopping")
-      ? "正在停止服务"
-      : "正在启动服务"
-    : hasActiveServiceProcess ? "停止全部服务" : "启动全部服务";
-  const primaryServiceActionDisabled = primaryServiceActionTransitioning;
   const startService = useCallback(
     (id: ServiceId) => {
       void runServiceAction(`${id}:start`, async () => {
         if (!window.maibotDesktop) throw new Error("Electron bridge 未连接");
-        return window.maibotDesktop.services.start(id);
+        if (id === "maibot") await syncMaiBotSelection();
+        return window.maibotDesktop.services.start(id, id === "maibot" ? selectedMaiBotInstance?.id : undefined);
       });
     },
-    [runServiceAction],
+    [runServiceAction, selectedMaiBotInstance?.id, syncMaiBotSelection],
   );
   const stopService = useCallback(
     (id: ServiceId) =>
       void runServiceAction(`${id}:stop`, async () => {
         if (!window.maibotDesktop) throw new Error("Electron bridge 未连接");
-        return window.maibotDesktop.services.stop(id);
+        if (id === "maibot") await syncMaiBotSelection();
+        return window.maibotDesktop.services.stop(id, id === "maibot" ? selectedMaiBotInstance?.id : undefined);
       }),
-    [runServiceAction],
+    [runServiceAction, selectedMaiBotInstance?.id, syncMaiBotSelection],
   );
+  const runMaiBotHost = useCallback((action: "start" | "stop") => {
+    void runServiceAction(`host:${action}`, async () => {
+      if (!window.maibotDesktop) throw new Error("Electron bridge 未连接");
+      return action === "stop" ? window.maibotDesktop.services.stopMaiBotHost() : window.maibotDesktop.services.startMaiBotHost();
+    });
+  }, [runServiceAction]);
+  const primaryServiceActionDisabled = primaryServiceActionTransitioning || instanceTransitioning ||
+    (maibotHostMode && (!maibotWebviewAvailable || !selectedMaiBotInstance));
+  const runPrimaryServiceAction = useCallback(() => {
+    if (primaryServiceActionDisabled) return;
+    if (maibotHostMode) {
+      if (primaryServiceActive) stopService("maibot");
+      else startService("maibot");
+    } else if (primaryServiceActive) {
+      stopAll();
+    } else {
+      startAll();
+    }
+  }, [maibotHostMode, primaryServiceActionDisabled, primaryServiceActive, startAll, startService, stopAll, stopService]);
+  const primaryServiceActionLabel = snapshot?.runtimeOperation ? `正在${snapshot.runtimeOperation}` : maibotHostMode
+    ? !maibotWebviewAvailable ? "宿主与 WebUI 尚未就绪"
+      : selectedMaiBotInstance ? `${primaryServiceActive ? "停止" : "启动"} ${selectedMaiBotInstance.name}`
+        : "请先在 WebUI 选择麦麦实例"
+    : primaryServiceActionTransitioning
+      ? actionBusy?.includes(":stop") || services.some((service) => service.status === "stopping")
+        ? "正在停止服务" : "正在启动服务"
+      : primaryServiceActive ? "停止全部服务" : "启动全部服务";
   const selectTab = useCallback((value: string) => {
     if (value === "maibot") {
       // Returning to the tab must preserve the guest's current document and route.
@@ -773,11 +830,14 @@ export function DesktopShell(): React.JSX.Element {
     syncRetroTabIndicator(activeTab);
   }, [activeTab, syncRetroTabIndicator]);
 
-  const openPluginConfig = useCallback((pluginId: string) => {
-    setMaibotWebviewPath(pluginConfigWebuiPath(pluginId));
+  const openMaiBotPage = useCallback((path: string) => {
+    setMaibotWebviewPath(path);
     setMaibotWebviewNavigationRequest((request) => request + 1);
     setActiveTab("maibot");
   }, []);
+  const openPluginConfig = useCallback((pluginId: string) => {
+    openMaiBotPage(pluginConfigWebuiPath(pluginId, snapshot?.platform));
+  }, [openMaiBotPage, snapshot?.platform]);
 
   const openTerminalSession = useCallback((sessionId: string) => {
     if (!showTerminalTab) {
@@ -851,16 +911,33 @@ export function DesktopShell(): React.JSX.Element {
     };
   }, [useRetroChrome]);
 
-  const webviewToolbarActive = activeTab === "maibot";
 
+  const maibotPageControllable = activeTab === "maibot" && maibotWebviewAvailable;
   const toolbarActions = (
     <div
       className={cn(
         "flex shrink-0 items-center gap-1",
-        !webviewToolbarActive && "ml-auto",
         useRetroChrome && "py-1",
       )}
     >
+    <ServiceStatusPill
+      active={primaryServiceActive}
+      primaryDisabled={primaryServiceActionDisabled}
+      onToggleMaiBotHost={maibotHostMode ? () => runMaiBotHost(maibotService?.managed ? "stop" : "start") : undefined}
+      onOpenExternal={maibotPageControllable ? () => webviewControlsRef.current?.openExternal() : undefined}
+      onPrimary={runPrimaryServiceAction}
+      onReload={maibotPageControllable ? () => webviewControlsRef.current?.refresh() : undefined}
+      onStartAll={startAll}
+      onStartService={startService}
+      onStopAll={stopAll}
+      operation={snapshot?.runtimeOperation ?? undefined}
+      primaryLabel={primaryServiceActionLabel}
+      qqBackendAvailable={Boolean(qqBackendService) && messagePlatformConfigured}
+      qqBackendName={qqBackendName}
+      service={maibotService}
+      transitioning={primaryServiceActionTransitioning || instanceTransitioning}
+      webuiUrl={maibotWebviewAvailable ? maibotService?.url : undefined}
+    />
     <div className="flex items-center" ref={setMaibotUpdateHost} />
     <Button
       aria-label="设置"
@@ -880,100 +957,6 @@ export function DesktopShell(): React.JSX.Element {
     >
       <Settings />
     </Button>
-    {useRetroChrome ? (
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button
-            aria-label={primaryServiceActionLabel}
-            className={cn("retro-top-action w-14 border-primary bg-primary px-0 text-primary-foreground hover:bg-primary/90", retroTopActionIconClassName)}
-            disabled={primaryServiceActionDisabled}
-            onClick={runPrimaryServiceAction}
-            size="sm"
-            variant="secondary"
-          >
-            {primaryServiceActionTransitioning ? (
-              <Loader2 className="animate-spin" />
-            ) : hasActiveServiceProcess ? (
-              <Square />
-            ) : (
-              <Play />
-            )}
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent>
-          {primaryServiceActionLabel}
-        </TooltipContent>
-      </Tooltip>
-    ) : (
-      <div className="flex shrink-0 items-center">
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              aria-label={primaryServiceActionLabel}
-              className={cn("h-7 w-8 px-0 text-[11px]", !hasActiveServiceProcess && "rounded-r-none")}
-              disabled={primaryServiceActionDisabled}
-              onClick={runPrimaryServiceAction}
-              size="sm"
-              variant="default"
-            >
-              {primaryServiceActionTransitioning ? (
-                <Loader2 className="animate-spin" />
-              ) : hasActiveServiceProcess ? (
-                <Square />
-              ) : (
-                <Play />
-              )}
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>
-            {primaryServiceActionLabel}
-          </TooltipContent>
-        </Tooltip>
-        {!hasActiveServiceProcess && !primaryServiceActionTransitioning ? (
-          <DropdownMenuPrimitive.Root>
-            <DropdownMenuPrimitive.Trigger asChild>
-              <Button
-                aria-label="选择要启动的服务"
-                className="-ml-px h-7 w-5 rounded-l-none border-l border-primary-foreground/25 px-0 text-[11px]"
-                disabled={actionBusy !== null}
-                size="sm"
-                variant="default"
-              >
-                <ChevronDown className="size-3" />
-              </Button>
-            </DropdownMenuPrimitive.Trigger>
-            <DropdownMenuPrimitive.Portal>
-              <DropdownMenuPrimitive.Content
-                align="end"
-                className="z-50 min-w-40 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg shadow-black/15"
-                sideOffset={6}
-              >
-                <DropdownMenuPrimitive.Item className={toolbarMenuItemClassName} onSelect={startAll}>
-                  <Play className="size-3.5" />
-                  <span className="flex-1">启动全部服务</span>
-                </DropdownMenuPrimitive.Item>
-                <DropdownMenuPrimitive.Item
-                  className={toolbarMenuItemClassName}
-                  disabled={!maibotService}
-                  onSelect={() => startService("maibot")}
-                >
-                  <Play className="size-3.5" />
-                  启动 MaiBot
-                </DropdownMenuPrimitive.Item>
-                <DropdownMenuPrimitive.Item
-                  className={toolbarMenuItemClassName}
-                  disabled={!qqBackendService || !messagePlatformConfigured}
-                  onSelect={() => startService("napcat")}
-                >
-                  <Play className="size-3.5" />
-                  启动 {qqBackendName}
-                </DropdownMenuPrimitive.Item>
-              </DropdownMenuPrimitive.Content>
-            </DropdownMenuPrimitive.Portal>
-          </DropdownMenuPrimitive.Root>
-        ) : null}
-      </div>
-    )}
     <Tooltip>
       <TooltipTrigger asChild>
         <Button
@@ -1049,22 +1032,26 @@ export function DesktopShell(): React.JSX.Element {
 
   const maibotWebuiStatusPanel = (
     <MaiBotWebuiStatusPanel
-      busy={actionBusy?.startsWith("maibot:") ?? false}
+      busy={actionBusy?.startsWith("maibot:") || actionBusy?.startsWith("host:") || false}
       millennium={appearance.mode === "millennium"}
       onOpenFolder={openMaiBotRoot}
       onOpenSettings={() => selectTab("settings")}
       onOpenTerminal={showTerminalTab ? () => selectTab("terminal") : undefined}
-      onStart={startService}
-      onStop={stopService}
+      onStart={maibotHostMode ? () => runMaiBotHost("start") : startService}
+      onStop={maibotHostMode ? () => runMaiBotHost("stop") : stopService}
       retro={useRetroChrome}
       service={maibotService}
     />
   );
 
   const agreementPending = Boolean(snapshot && !snapshot.startupAgreement.isDismissed);
+  // Keep the existing update dialog/progress mounted while its candidate asks
+  // for review. The first-install wizard stays mounted in its own startup flow.
+  const candidateReviewDialog = agreementPending && Boolean(snapshot?.startupAgreement.candidateSource) && !preparing;
   // Until the first snapshot arrives, neither agreement nor preparation is known.
-  const onboarding = !snapshot || preparing || agreementPending;
+  const onboarding = !snapshot || preparing || (agreementPending && !candidateReviewDialog);
   const preloadMaiBot = preparing && !agreementPending && maibotService?.status === "running" && maibotService.health === "ready";
+  const showWorkspace = !onboarding || preloadMaiBot;
 
   return (
     <TooltipProvider delayDuration={250}>
@@ -1084,33 +1071,37 @@ export function DesktopShell(): React.JSX.Element {
           >
           <Titlebar
             serviceStatus={maibotService?.status}
-            coreHostRef={setMaibotCoreHost}
-            brand={onboarding ? <MaiBotOverviewCard localVersion={snapshot?.moduleVersions.maibotLocal} launcherVersion={snapshot?.appVersion ?? "0.7.0"} retro={useRetroChrome} /> : undefined}
+            serviceHealth={maibotService?.health}
+            brand={<MaiBotOverviewCard localVersion={snapshot?.moduleVersions.maibotLocal} launcherVersion={snapshot?.appVersion ?? "0.7.0"} retro={useRetroChrome} />}
+            brandColumnWidth={onboarding ? undefined : brandColumnWidth}
+            brandHome={!onboarding}
+            sidebarToggle={!onboarding && brandColumnWidth ? { collapsed: webuiSidebarCollapsed, onToggle: toggleWebuiSidebar } : undefined}
+            onBrandClick={onboarding || webuiHomeLocked ? undefined : goMaiBotHome}
             appVersion={snapshot?.appVersion ?? "0.1.0"}
             retro={useRetroChrome}
             navigation={onboarding ? undefined : navigationTabs}
-            toolbar={!onboarding && (
-              <div className="ml-3 flex min-w-0 flex-1 items-center">
-                <div className={cn("min-w-0 flex-1", webviewToolbarActive ? "flex h-full items-center" : "hidden")} ref={setWebviewToolbarHost} />
-              </div>
-            )}
-            actions={!onboarding && (
-              <>
-                {toolbarActions}
-              </>
-            )}
+            actions={onboarding
+              ? recoveryAvailable && !agreementPending ? <div className="flex items-center" ref={setMaibotUpdateHost} /> : undefined
+              : toolbarActions}
           />
 
           {!onboarding && actionError ? (
             <div className="flex shrink-0 items-center gap-3 border-b border-destructive/30 bg-destructive/10 px-4 py-1.5 text-[12px] text-destructive" role="alert">
               <span className="min-w-0 flex-1 break-words">{actionError}</span>
+              {conflictingCorePort !== undefined ? (
+                <Button className="shrink-0" size="sm" variant="secondary" onClick={() => {
+                  setActionError(null);
+                  setActiveTab("settings");
+                  setMaiBotPortSettingsRequest((request) => request + 1);
+                }}>端口设置</Button>
+              ) : null}
               <Button aria-label="关闭错误提示" className="size-6" onClick={() => setActionError(null)} size="icon-sm" variant="ghost">
                 <X />
               </Button>
             </div>
           ) : null}
 
-          {snapshot && agreementPending ? (
+          {snapshot && agreementPending && !candidateReviewDialog ? (
             <StartupAgreementPage onSnapshot={setSnapshot} snapshot={snapshot} />
           ) : null}
           {snapshot ? (
@@ -1118,6 +1109,7 @@ export function DesktopShell(): React.JSX.Element {
               onOpenTab={selectTab}
               onSnapshot={setSnapshot}
               onPreparingChange={setPreparing}
+              onRecoveryAvailableChange={setRecoveryAvailable}
               webuiState={maiBotPageState}
               onReloadWebui={reloadStartupWebui}
               snapshot={snapshot}
@@ -1134,7 +1126,7 @@ export function DesktopShell(): React.JSX.Element {
             </main>
           )}
           {/* Main */}
-          {!onboarding || preloadMaiBot ? <main
+          {snapshot && (!agreementPending || snapshot.startupAgreement.candidateSource) ? <main
             className="flex min-h-0 flex-1 flex-col"
             inert={onboarding}
             style={onboarding ? { position: "absolute", inset: 0, opacity: 0, pointerEvents: "none" } : { viewTransitionName: "startup-screen" }}
@@ -1147,12 +1139,14 @@ export function DesktopShell(): React.JSX.Element {
               className={tabPageTransitionClassName}
               style={tabPageTransitionStyle("message-platform", activeTab, tabPageOrder)}
             >
-              {snapshot && !onboarding ? (
-                <MessagePlatformPanel
-                  coreToolbarTarget={maibotCoreHost}
+              {/* Keep one updater mounted through candidate review and Dashboard handoff. */}
+              <MessagePlatformPanel
                   updateToolbarTarget={maibotUpdateHost}
-                  active={activeTab === "message-platform"}
+                  active={!onboarding && activeTab === "message-platform"}
+                  updatesOnly={onboarding}
                   onOpenPluginConfig={openPluginConfig}
+                  onOpenAdapterMarketplace={() => openMaiBotPage("/plugins")}
+                  onOpenAdapterManagement={() => openMaiBotPage("/adapter-management")}
                   onOpenTerminalSession={openTerminalSession}
                   onSnapshot={setSnapshot}
                   onStartService={startService}
@@ -1160,16 +1154,8 @@ export function DesktopShell(): React.JSX.Element {
                   serviceActionBusy={actionBusy}
                   snapshot={snapshot}
                 />
-              ) : (
-                <div className="grid h-full place-items-center text-sm text-muted-foreground">
-                  <span className="flex items-center gap-2">
-                    <Loader2 className="size-3.5 animate-spin" />
-                    正在读取消息平台状态
-                  </span>
-                </div>
-              )}
             </TabsContent>
-
+            {showWorkspace ? <>
             <TabsContent
               forceMount
               inert={activeTab !== "maibot"}
@@ -1179,6 +1165,7 @@ export function DesktopShell(): React.JSX.Element {
             >
               {maibotWebviewAvailable ? (
                 <WebviewPanel
+                  key={`${maibotService?.cwd ?? ""}:${snapshot?.moduleVersions.maibotSelectedAt ?? 0}:${snapshot?.moduleVersions.maibotLocal ?? ""}`}
                   onLoadStateChange={setMaiBotPageState}
                   animateLoad={!preparing}
                   active={activeTab === "maibot"}
@@ -1186,8 +1173,11 @@ export function DesktopShell(): React.JSX.Element {
                   readMaiBotAppearance
                   loadingFallback={maibotWebuiStatusPanel}
                   title="MaiBot WebUI"
+                  hostTransfersCoordinated={maibotService?.hostTransfersCoordinated}
                   toolbarPlacement="external"
-                  toolbarTarget={webviewToolbarHost}
+                  onWebuiLayout={handleWebuiLayout}
+                  onMaiBotInstanceSelection={maibotHostMode ? reportMaiBotSelection : undefined}
+                  controlsRef={webviewControlsRef}
                   reloadTrigger={maibotWebviewNavigationRequest}
                   url={maibotWebviewTarget.entryUrl}
                   navigationTargetUrl={maibotWebviewTarget.targetUrl}
@@ -1229,6 +1219,7 @@ export function DesktopShell(): React.JSX.Element {
             >
               {snapshot ? (
                 <SettingsStatusPanel
+                  maiBotPortSettingsRequest={maiBotPortSettingsRequest}
                   onSnapshot={setSnapshot}
                   snapshot={snapshot}
                 />
@@ -1241,6 +1232,7 @@ export function DesktopShell(): React.JSX.Element {
                 </div>
               )}
             </TabsContent>
+            </> : null}
             </div>
         </main> : null}
           </Tabs>
@@ -1249,6 +1241,12 @@ export function DesktopShell(): React.JSX.Element {
 
           {!onboarding ? <DependencyPreparationNotice logs={dependencyMigrationLogs} service={maibotService} /> : null}
           <Toaster />
+          {snapshot && candidateReviewDialog ? <Dialog open>
+            <DialogContent size="xl" showCloseButton={false} className="h-[85vh]" onEscapeKeyDown={event => event.preventDefault()} onPointerDownOutside={event => event.preventDefault()}>
+              <DialogHeader title="审阅本次 Core 候选须知" description="原实例尚未切换；只有确认当前原文与来源后才继续。" />
+              <StartupAgreementPage onSnapshot={setSnapshot} snapshot={snapshot} />
+            </DialogContent>
+          </Dialog> : null}
         </div>
       </div>
     </TooltipProvider>

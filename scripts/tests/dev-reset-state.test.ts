@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, parse, resolve } from "node:path";
 import { assertLooksLikeMaiBotRoot, fullResetTargets, readStoredComponentRoots } from "../dev/reset-dev-state";
@@ -10,6 +10,17 @@ afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { rec
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "maibot-reset-")); roots.push(root);
   return { root, instance: join(root, "modules", "MaiBot") };
+}
+
+async function resetCommand(root: string, args: string[]): Promise<string[]> {
+  const preload = join(root, "reset-os-preload.ts");
+  // Isolate the child's OS-derived paths as well as its explicit component
+  // paths. A regression must only ever delete files owned by this fixture.
+  await writeFile(preload, `import { mock } from "bun:test";
+const actual = { ...await import("node:os") };
+mock.module("node:os", () => ({ ...actual, homedir: () => ${JSON.stringify(join(root, "synthetic-home"))} }));
+`);
+  return [process.execPath, "--preload", preload, resolve("scripts/dev/reset-dev-state.ts"), ...args];
 }
 
 test("reset accepts missing and template-only default instances before PyPI installation", async () => {
@@ -57,23 +68,25 @@ test("dev reset dry run works in a fresh template-only workspace without deletin
   const { root, instance } = await fixture();
   const template = join(instance, "plugins", "snowluma-adapter", "plugin.py");
   await mkdir(join(instance, "plugins", "snowluma-adapter"), { recursive: true }); await writeFile(template, "adapter template");
-  const child = Bun.spawn([process.execPath, resolve("scripts/dev/reset-dev-state.ts"), "--dry-run"], {
+  const child = Bun.spawn(await resetCommand(root, ["--dry-run"]), {
     cwd: root, stdout: "pipe", stderr: "pipe",
-    env: { ...process.env, APPDATA: join(root, "appdata"), XDG_CONFIG_HOME: join(root, "appdata") },
+    env: { ...process.env, APPDATA: join(root, "appdata"), XDG_CONFIG_HOME: join(root, "appdata"), NAPCAT_QQ_CONTAINER: join(root, "synthetic-external-QQ") },
   });
   const [output, error, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   expect(code).toBe(0); expect(error).toBe(""); expect(output).toContain("Dry run complete.");
+  if (process.platform === "darwin") expect(output).toContain(join(root, "synthetic-home", "Library", "Application Support", "MaiBotOneKeyDesktop"));
   expect(existsSync(template)).toBe(true); expect(existsSync(join(instance, "config"))).toBe(false);
 });
 
-async function runReset(root: string, args: string[]) {
-  const child = Bun.spawn([process.execPath, resolve("scripts/dev/reset-dev-state.ts"), ...args], {
+async function runReset(root: string, args: string[], extraEnv: Record<string, string> = {}) {
+  const child = Bun.spawn(await resetCommand(root, args), {
     cwd: root, stdout: "pipe", stderr: "pipe",
-    env: { ...process.env, APPDATA: join(root, "appdata"), XDG_CONFIG_HOME: join(root, "appdata") },
+    env: { ...process.env, APPDATA: join(root, "appdata"), XDG_CONFIG_HOME: join(root, "appdata"), NAPCAT_QQ_CONTAINER: join(root, "synthetic-external-QQ"), ...extraEnv },
   });
   const [output, error, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   expect(error).toBe("");
   expect(code).toBe(0);
+  if (process.platform === "darwin") expect(output).toContain(join(root, "synthetic-home", "Library", "Application Support", "MaiBotOneKeyDesktop"));
   return output;
 }
 
@@ -105,6 +118,38 @@ test("full reset preview preserves installs; full reset removes install and roll
   expect(existsSync(plugin)).toBe(true);
   expect(existsSync(runtime)).toBe(true);
 });
+
+for (const args of [[], ["--full"]]) {
+  test.skipIf(process.platform !== "darwin")(`Core-only macOS reset preserves an external QQ container (${args.join(" ") || "ordinary"})`, async () => {
+    const { root } = await installedFixture();
+    const container = join(root, "synthetic-external-QQ");
+    const sentinel = join(container, "Documents", "napcat", "config", "preserved.json");
+    await mkdir(join(sentinel, ".."), { recursive: true });
+    await writeFile(sentinel, '{"synthetic":"preserve outside OneKey"}\n');
+    const output = await runReset(root, args, { NAPCAT_QQ_CONTAINER: container });
+    expect(output).not.toContain(container);
+    expect(await readFile(sentinel, "utf8")).toBe('{"synthetic":"preserve outside OneKey"}\n');
+  });
+}
+
+for (const args of [["--source"], ["--full", "--keep-deps"], ["--ful"]]) {
+  test(`unsupported reset arguments ${args.join(" ")} fail before deleting data`, async () => {
+    const { root, instance, environment, deployment } = await installedFixture();
+    const config = join(instance, "config", "bot_config.toml");
+    const before = await readFile(config, "utf8");
+    const proc = Bun.spawn(await resetCommand(root, args), {
+      cwd: root, stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, APPDATA: join(root, "appdata"), XDG_CONFIG_HOME: join(root, "appdata"), NAPCAT_QQ_CONTAINER: join(root, "synthetic-external-QQ") },
+    });
+    const [output, error, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    expect(code).toBe(1);
+    expect(error).toContain("未知重置参数");
+    expect(output).not.toContain("reset targets");
+    expect(await readFile(config, "utf8")).toBe(before);
+    expect(existsSync(environment)).toBe(true);
+    expect(existsSync(deployment)).toBe(true);
+  });
+}
 
 test("ordinary reset continues to preserve the installed MaiBot environment", async () => {
   const { root, instance, environment, deployment } = await installedFixture();

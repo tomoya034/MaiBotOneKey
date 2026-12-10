@@ -7,7 +7,9 @@ import { InstanceRegistry, readInstallerInstanceRoot } from "./instance-registry
 import { configureDevelopmentInstances, INSTANCE_RELAUNCH_ARG } from "./development-instances";
 import { DEV_RESUME_INSTANCE_ENV } from "../../shared/development-restart";
 import { readSharedProtocols } from "./shared-protocols";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { externalDataRoot } from "../platform/data-root";
+import { ensureMacIconStartup, initializeMacRegistry, type LegacyChooser } from "./macos-instance-bootstrap";
 import type { RuntimePaths } from "../../shared/contracts";
 import { DEV_MODE_ENV, DEV_SOURCE_ENV, LOCAL_DASHBOARD_DEV_ENV, developmentInstanceRoot, developmentRuntimeProfile, resolvePythonEnvironmentRoot } from "./service-startup-defaults";
 
@@ -23,8 +25,12 @@ function createInstallScope(installRoot: string): string {
   return createHash("sha256").update(installRoot).digest("hex").slice(0, 12);
 }
 
-export function configureRuntimePaths(): RuntimePaths {
+export function configureRuntimePaths(chooseLegacy?: LegacyChooser, options: { configureBrowserPaths?: boolean } = {}): RuntimePaths {
+  if (app.isPackaged && process.platform === "darwin" && options.configureBrowserPaths !== false && app.isReady()) {
+    throw new Error("macOS browser storage must be configured before Electron ready; existing data has been preserved.");
+  }
   const installRoot = resolveInstallRoot();
+  const appBundleRoot = app.isPackaged && process.platform === "darwin" ? resolve(dirname(process.execPath), "../..") : undefined;
   const payloadRoot = resolvePayloadRoot(installRoot);
   const installScope = createInstallScope(installRoot);
   let profile = developmentRuntimeProfile(installRoot, app.isPackaged);
@@ -44,7 +50,10 @@ export function configureRuntimePaths(): RuntimePaths {
     instanceRegistryRoot = testRoot ? join(testRoot, "launcher") : join(app.getPath("appData"), "MaiBotOneKeyDesktop", "launcher");
     const seed = testRoot ? undefined : readInstallerInstanceRoot(installRoot);
     const registry = new InstanceRegistry(instanceRegistryRoot);
-    const state = registry.initialize(testRoot ? join(testRoot, "legacy") : legacyRoot, testRoot ? join(testRoot, "default-instance") : defaultResourceRoot, seed, !testRoot, [installRoot]);
+    const protectedRoots = [installRoot, ...(appBundleRoot ? [appBundleRoot] : [])];
+    const state = app.isPackaged && process.platform === "darwin"
+      ? initializeMacRegistry(registry, chooseLegacy, protectedRoots)
+      : registry.initialize(testRoot ? join(testRoot, "legacy") : legacyRoot, testRoot ? join(testRoot, "default-instance") : defaultResourceRoot, seed, !testRoot, protectedRoots);
     const active = state.instances.find(item => item.id === state.activeId)!;
     userDataRoot = active.settingsRoot;
     defaultResourceRoot = active.resourceRoot;
@@ -72,14 +81,21 @@ export function configureRuntimePaths(): RuntimePaths {
   const stored = { ...readStoredResourcePaths(userDataRoot), ...sharedProtocols?.paths };
   const bundledModulesRoot = join(payloadRoot, "modules");
 
+  if (appBundleRoot) {
+    for (const root of [userDataRoot, defaultResourceRoot, defaults.maibot]) externalDataRoot(root, appBundleRoot);
+  }
+
   // Share the launcher OS lock across instances; keep browser state isolated per profile.
-  app.setPath("userData", instanceRegistryRoot ?? userDataRoot);
-  if (instanceRegistryRoot) {
-    mkdirSync(userDataRoot, { recursive: true });
-    app.setPath("sessionData", userDataRoot);
+  if (options.configureBrowserPaths !== false) {
+    app.setPath("userData", instanceRegistryRoot ?? userDataRoot);
+    if (instanceRegistryRoot) {
+      mkdirSync(userDataRoot, { recursive: true });
+      app.setPath("sessionData", userDataRoot);
+    }
   }
 
   const paths: RuntimePaths = {
+    appBundleRoot,
     protocolSettingsRoot: sharedProtocols?.settingsRoot,
     instanceRegistryRoot,
     activeInstanceId,
@@ -102,5 +118,9 @@ export function configureRuntimePaths(): RuntimePaths {
     logsRoot: join(userDataRoot, "logs"),
   };
   applyRuntimeResourcePaths(paths, profile.mode === "source" ? { ...stored, maibot: profile.sourceRoot } : stored);
+  if (appBundleRoot) {
+    for (const root of [paths.maibotRoot, paths.napcatRoot, paths.snowlumaRoot, paths.pythonEnvRoot, paths.logsRoot]) externalDataRoot(root, appBundleRoot);
+    ensureMacIconStartup(paths);
+  }
   return paths;
 }

@@ -9,17 +9,23 @@ import type {
   PtyStopRequest,
 } from "../../shared/contracts";
 import { PtySessionManager } from "../pty/pty-session-manager";
+import { assertTrustedRenderer } from "../security-policy";
 
 interface RegisterPtyIpcOptions {
   manager: PtySessionManager;
   getMainWindow: () => BrowserWindow | null;
+  rendererUrl: string;
 }
 
 function isMissingSession(error: unknown): boolean {
   return error instanceof Error && error.message.startsWith("PTY session not found:");
 }
 
-export function registerPtyIpc({ manager, getMainWindow }: RegisterPtyIpcOptions): void {
+export function registerPtyIpc({ manager, getMainWindow, rendererUrl }: RegisterPtyIpcOptions): void {
+  const handle: typeof ipcMain.handle = (channel, listener) => ipcMain.handle(channel, (event, ...args) => {
+    assertTrustedRenderer(event, getMainWindow(), rendererUrl);
+    return listener(event, ...args);
+  });
   const sendToRenderer = (channel: string, payload: unknown): void => {
     const window = getMainWindow();
     if (!window || window.isDestroyed()) {
@@ -34,15 +40,15 @@ export function registerPtyIpc({ manager, getMainWindow }: RegisterPtyIpcOptions
   manager.on("error", (event) => sendToRenderer("pty:error", event));
   manager.on("snapshot", (snapshot) => sendToRenderer("pty:snapshot", snapshot));
 
-  ipcMain.handle("pty:start", (_event, request: PtyStartRequest): PtySessionSnapshot => {
+  handle("pty:start", (_event, request: PtyStartRequest): PtySessionSnapshot => {
     return manager.start(request);
   });
 
-  ipcMain.handle("pty:input", (_event, request: PtyInputRequest): void => {
+  handle("pty:input", (_event, request: PtyInputRequest): void => {
     manager.input(request);
   });
 
-  ipcMain.handle("pty:resize", (_event, request: PtyResizeRequest): void => {
+  handle("pty:resize", (_event, request: PtyResizeRequest): void => {
     try {
       manager.resize(request);
     } catch (error) {
@@ -52,27 +58,27 @@ export function registerPtyIpc({ manager, getMainWindow }: RegisterPtyIpcOptions
     }
   });
 
-  ipcMain.handle("pty:stop", (_event, request: PtyStopRequest): void => {
+  handle("pty:stop", (_event, request: PtyStopRequest): void => {
     manager.stop(request);
   });
 
-  ipcMain.handle("pty:kill", (_event, sessionId: string): void => {
+  handle("pty:kill", (_event, sessionId: string): void => {
     manager.kill(sessionId);
   });
 
-  ipcMain.handle("pty:close", (_event, sessionId: string): void => {
+  handle("pty:close", (_event, sessionId: string): void => {
     manager.close(sessionId);
   });
 
-  ipcMain.handle("pty:clear", (_event, sessionId: string): void => {
+  handle("pty:clear", (_event, sessionId: string): void => {
     manager.clear(sessionId);
   });
 
-  ipcMain.handle("pty:list", (): PtySessionSnapshot[] => {
+  handle("pty:list", (): PtySessionSnapshot[] => {
     return manager.list();
   });
 
-  ipcMain.handle("pty:getBuffer", (_event, sessionId: string): PtyBufferSnapshot | null => {
+  handle("pty:getBuffer", (_event, sessionId: string): PtyBufferSnapshot | null => {
     try {
       return manager.getBuffer(sessionId);
     } catch (error) {

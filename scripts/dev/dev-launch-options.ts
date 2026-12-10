@@ -6,6 +6,7 @@ export interface DevLaunchOptions {
   mode: DevelopmentMode;
   sourceRoot: string;
   localDashboard: boolean;
+  instances?: boolean;
   dryRun: boolean;
   help: boolean;
 }
@@ -17,6 +18,7 @@ export function parseDevLaunchOptions(args: string[], workspaceRoot: string, def
     const arg = args[index];
     if (arg === "--") continue;
     if (arg === "--local-dashboard") options.localDashboard = true;
+    else if (arg === "--instances") options.instances = true;
     else if (arg === "--dry-run") options.dryRun = true;
     else if (arg === "--help" || arg === "-h") options.help = true;
     else if (arg === "--mode" || arg === "--source") {
@@ -29,6 +31,7 @@ export function parseDevLaunchOptions(args: string[], workspaceRoot: string, def
     } else throw new Error(`未知开发参数：${arg}`);
   }
   if (options.mode === "pypi" && (sourceSpecified || options.localDashboard)) throw new Error("--source 和 --local-dashboard 请配合源码模式使用：bun run dev:source");
+  if (options.mode === "source" && options.instances) throw new Error("多实例测试请使用 bun run dev --instances，不要与固定源码模式混用。");
   return options;
 }
 

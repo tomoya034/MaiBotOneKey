@@ -1,5 +1,55 @@
 import { expect, test } from "bun:test";
-import { transitionStartupScene } from "../../src/renderer/src/lib/startup-transition";
+import { prepareStartupScene, transitionStartupScene } from "../../src/renderer/src/lib/startup-transition";
+
+test("candidate review commits without capturing the running application", async () => {
+  const oldDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  try {
+    Object.defineProperty(globalThis, "document", { configurable: true, value: {
+      startViewTransition: () => { throw new Error("candidate progress must remain live"); },
+    } });
+    let visible = "review";
+    await prepareStartupScene(async () => "installer", (value) => { visible = value; }, false);
+    expect(visible).toBe("installer");
+    await expect(prepareStartupScene(async () => { throw new Error("consent failed"); }, () => { visible = "wrong"; }, false)).rejects.toThrow("consent failed");
+    expect(visible).toBe("installer");
+  } finally {
+    if (oldDocument) Object.defineProperty(globalThis, "document", oldDocument); else Reflect.deleteProperty(globalThis, "document");
+  }
+});
+
+test("slow agreement IPC finishes before Chromium captures a startup scene", async () => {
+  const oldDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  let confirm!: (value: string) => void;
+  const response = new Promise<string>((resolve) => { confirm = resolve; });
+  let captures = 0;
+  let visible = "agreement";
+  try {
+    Object.defineProperty(globalThis, "window", { configurable: true, value: { matchMedia: () => ({ matches: false }) } });
+    Object.defineProperty(globalThis, "document", { configurable: true, value: {
+      startViewTransition: (update: () => Promise<void>) => {
+        captures++;
+        const done = Promise.resolve().then(update);
+        return { ready: done, finished: done, updateCallbackDone: done };
+      },
+    } });
+    const pending = prepareStartupScene(() => response, (value) => { visible = value; });
+    await Promise.resolve();
+    expect(captures).toBe(0);
+    expect(visible).toBe("agreement");
+    confirm("installer");
+    await pending;
+    expect(captures).toBe(1);
+    expect(visible).toBe("installer");
+    await expect(prepareStartupScene(async () => { throw new Error("IPC failed"); }, () => { visible = "wrong"; })).rejects.toThrow("IPC failed");
+    expect(captures).toBe(1);
+    expect(visible).toBe("installer");
+  } finally {
+    confirm("installer");
+    if (oldDocument) Object.defineProperty(globalThis, "document", oldDocument); else Reflect.deleteProperty(globalThis, "document");
+    if (oldWindow) Object.defineProperty(globalThis, "window", oldWindow); else Reflect.deleteProperty(globalThis, "window");
+  }
+});
 
 test("startup confirmation runs directly when animation is unavailable or reduced", async () => {
   const oldDocument = Object.getOwnPropertyDescriptor(globalThis, "document");

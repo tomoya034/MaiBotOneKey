@@ -1,3 +1,4 @@
+// Windows protocol fixtures run against the Windows policy; no real QQ container is used.
 import { afterEach, expect, test } from "bun:test";
 import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -18,9 +19,12 @@ test("first Core preparation installs both adapters and preserves an existing of
   const paths = {
     bundledModulesRoot: join(root, "modules"),
     maibotRoot: join(root, "instance", "MaiBot"),
+    snowlumaRoot: join(root, "existing-SnowLuma"),
     logsRoot: join(root, "logs"),
     userDataRoot: join(root, "userData"),
   } as RuntimePaths;
+  await mkdir(paths.snowlumaRoot, { recursive: true });
+  await writeFile(join(paths.snowlumaRoot, "index.mjs"), "synthetic existing client");
   const bundledCore = join(paths.bundledModulesRoot, "MaiBot");
   const bundledSnowLuma = join(bundledCore, "plugins", "snowluma-adapter");
   await mkdir(bundledSnowLuma, { recursive: true });
@@ -33,7 +37,7 @@ test("first Core preparation installs both adapters and preserves an existing of
     join(root, "resources", "bundled-plugins", QQ_OFFICIAL_ADAPTER_DIRECTORY),
     { recursive: true },
   );
-  const manager = new InitManager(paths);
+  const manager = new InitManager(paths, "win32");
   await manager.ensureServiceReady("maibot");
   const official = join(paths.maibotRoot, "plugins", QQ_OFFICIAL_ADAPTER_DIRECTORY);
   expect(existsSync(join(paths.maibotRoot, "plugins", "snowluma-adapter", "plugin.py"))).toBe(true);
@@ -64,7 +68,7 @@ test("first Core preparation installs both adapters and preserves an existing of
   await expect(manager.setQqProtocol("official", { officialCredentials: { appId: "new-id", appSecret: " " } })).rejects.toThrow("请填写 AppID 和 AppSecret");
   expect(manager.getQqProtocolSync()).toBe("snowluma");
   await manager.setQqProtocol("official");
-  expect(new InitManager(paths).getQqProtocolSync()).toBe("official");
+  expect(new InitManager(paths, "win32").getQqProtocolSync()).toBe("official");
   expect(manager.getQqBackendSync()).toBe("snowluma");
   expect(JSON.parse(await readFile(backendStatePath, "utf8")).connections).toEqual(connections);
   await manager.setQqProtocol("official", { officialCredentials: { appId: "new-id", appSecret: "fixture-secret" } });

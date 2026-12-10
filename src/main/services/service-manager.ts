@@ -1,12 +1,16 @@
 import { RuntimeOperationLock } from "./runtime-operation-lock";
+import { componentPolicy, requireLocalProtocol, UnsupportedPlatformFeatureError } from "./component-policy";
 import { EventEmitter } from "node:events";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { delimiter, dirname, join } from "node:path";
-import { isMaiBotPackageMode } from "./maibot-deployment-state";
+import { activePythonEnvironmentRoot, isMaiBotPackageMode, readMaiBotDeployment } from "./maibot-deployment-state";
+import { assertCorePortsAvailable } from "./core-listener-ports";
+import { MaiBotHostCommand } from "./maibot-host-command";
 import type {
+  MaiBotInstanceStatus,
   PtyDataEvent,
   PtyErrorEvent,
   PtyExitEvent,
@@ -31,8 +35,15 @@ import { defaultServiceStartupSettings, isLocalDashboardDevLaunch } from "./serv
 import { prepareSnowLumaEntry } from "./snowluma-auto-inject";
 import { version as launcherVersion } from "../../../package.json";
 import { mergeProcessEnvironment } from "../process-environment";
+import { workspaceDeployment } from "./macos-runtime-layout";
+import { withMacWorkspaceStopped } from "./macos-workspace-lease";
+import { macOwnedProcessTree, waitMacOwnedProcessesStopped, assertMacManagedListener, type MacOwnedProcess } from "./macos-process-identity";
+import { readActiveWorkspaceBots } from "./macos-workspace-layout";
+import { assertWorkspaceDashboardAvailable, createLiveWorkspaceVerifier } from "./macos-live-workspace-health";
+import { hasManagedArchiveBoundary } from "../security-policy";
 
 interface ServiceDefinition {
+  readyHost?: string;
   id: ServiceId;
   name: string;
   port: number;
@@ -75,11 +86,23 @@ interface ServiceState {
   stopTimer?: NodeJS.Timeout;
   restartTimer?: NodeJS.Timeout;
   healthFailures?: number;
+  startupHealthDeadline?: number;
+  hostOnly?: boolean;
+  /** Full update/recovery starts must pass complete health before the UI may
+   * independently control Bots. Candidate acceptance always verifies itself. */
+  hostUiReady?: boolean;
 }
 
 interface StoredServiceCommand {
   cwd?: string;
   commandLine?: string;
+}
+
+/** In-memory update intent, not a persisted Core/catalog format. */
+export interface MaiBotHostRunState {
+  root: string;
+  hostOnly: true;
+  runningBotIds: readonly string[];
 }
 
 interface StoredCommandFile {
@@ -101,6 +124,7 @@ interface StoredServiceStartupSettingsFile {
 
 const STOP_FORCE_AFTER_MS = 10_000;
 const WATCHDOG_INTERVAL_MS = 5_000;
+const STARTUP_HEALTH_TIMEOUT_MS = 20_000;
 const MAX_RESTART_ATTEMPTS = 3;
 const RESTART_DELAY_MS = 2_500;
 const LOCAL_DASHBOARD_ENV_NAME = "MAIBOT_WEBUI_USE_LOCAL_DASHBOARD";
@@ -266,10 +290,10 @@ function probePort(port: number, host = "127.0.0.1", timeoutMs = 450): Promise<b
   });
 }
 
-async function waitForPort(port: number, timeoutMs = 18_000): Promise<boolean> {
+async function waitForPort(port: number, timeoutMs = 18_000, host = "127.0.0.1"): Promise<boolean> {
   const startedAt = Date.now();
   while (Date.now() - startedAt < timeoutMs) {
-    if (await probePort(port)) {
+    if (await probePort(port, host)) {
       return true;
     }
     await new Promise((resolve) => setTimeout(resolve, 500));
@@ -436,6 +460,15 @@ function normalizeTerminalFontSize(value: unknown): number {
 }
 
 export class ServiceManager extends EventEmitter {
+  private readonly hostClient: MaiBotHostCommand;
+  private hostCapable = false;
+  private hostRuntimeRevision = 0;
+  private hostStart?: Promise<ServiceDescriptor>;
+  private hostStatusRequest?: Promise<void>;
+  private hostStatusError?: string;
+  private hostInstances: MaiBotInstanceStatus[] = [];
+  private selectedHostBotId?: string | null;
+  private hostActionPending = false;
   private readonly states = new Map<ServiceId, ServiceState>();
   private definitions: ServiceDefinition[];
   private readonly watchdogTimer: NodeJS.Timeout;
@@ -446,6 +479,22 @@ export class ServiceManager extends EventEmitter {
   private readonly logLineBuffers = new Map<ServiceId, string>();
   private snowLumaWebuiAuth: SnowLumaWebuiAuth;
   private snowLumaPasswordSaveInProgress = false;
+  private workspaceStopTree: MacOwnedProcess[] = [];
+  private workspaceHealth?: { generation:string; verify:(version:string)=>Promise<void>; error?:string };
+
+  private isMacWorkspace(): boolean { return process.platform === "darwin" && workspaceDeployment(readMaiBotDeployment(this.paths.maibotRoot)); }
+  async assertMaiBotListenerOwned(): Promise<void> {
+    const state=this.getState("maibot"),endpoint=this.initManager.readMaiBotWebUiEndpointSync();
+    if(!state.managed||!state.pid||endpoint.fallbackUsed)throw new Error("受控宿主尚未在有效地址监听，未传送登入资料");
+    await assertMacManagedListener(state.pid,endpoint.port,state.startedAt);
+  }
+  private async finishWorkspaceStop():Promise<void> {
+    if(!this.isMacWorkspace()&&!this.workspaceStopTree.length)return;
+    const python=this.pythonDependencyManager?.getPythonPath();
+    if(!python)throw new Error("缺少验证Host／Bot停止所需的Python");
+    await withMacWorkspaceStopped([this.paths.maibotRoot],python,async lease=>{lease.assertHeld();await waitMacOwnedProcessesStopped(this.workspaceStopTree);});
+    this.workspaceStopTree=[];this.workspaceHealth=undefined;
+  }
 
   constructor(
     private readonly paths: RuntimePaths,
@@ -456,6 +505,7 @@ export class ServiceManager extends EventEmitter {
     private readonly operationLock = new RuntimeOperationLock(),
   ) {
     super();
+    this.hostClient = new MaiBotHostCommand(paths, () => this.maiBotPythonPath());
     this.snowLumaWebuiAuth = new SnowLumaWebuiAuth(paths.snowlumaRoot, paths.protocolSettingsRoot ?? paths.userDataRoot);
     this.commandStore = new ServiceCommandStore(paths);
     this.terminalSettingsStore = new TerminalSettingsStore(paths);
@@ -486,15 +536,215 @@ export class ServiceManager extends EventEmitter {
   }
 
   private requestMissingQqAccount(): boolean {
+    if (componentPolicy(this.initManager.platform).coreOnly) return false;
     if (this.initManager.getQqProtocolSync() === "official" || this.initManager.hasMessagePlatformConfigured()) return false;
     this.emit("qq-account-setup-required", this.initManager.getQqBackendSync());
     return true;
   }
 
+  async detectMaiBotLaunchMode(): Promise<"host" | "legacy" | undefined> {
+    const context = this.hostContextKey();
+    const mode = await this.hostClient.detect();
+    if (context !== this.hostContextKey()) return undefined;
+    if (mode !== undefined && this.hostCapable !== (mode === "host")) {
+      this.hostCapable = mode === "host";
+      this.emit("snapshot", this.snapshot());
+    }
+    return mode;
+  }
+
+  private hostContextKey(): string {
+    const deployment = readMaiBotDeployment(this.paths.maibotRoot);
+    return JSON.stringify([this.hostRuntimeRevision, this.paths.maibotRoot,
+      this.maiBotPythonPath(), deployment?.generation, deployment?.packageVersion]);
+  }
+
+  private isCurrentHost(state: ServiceState, context: string): boolean {
+    const current = this.getState("maibot");
+    return context === this.hostContextKey() && current.managed && current.status === "running" &&
+      current.desired !== false && current.pid === state.pid && current.ptySessionId === state.ptySessionId &&
+      current.startedAt === state.startedAt && current.hostOnly === state.hostOnly;
+  }
+
+  private usesHostControls(state: ServiceState): boolean {
+    return Boolean(state.hostOnly || (state.hostUiReady && this.hostCapable && this.isMacWorkspace()));
+  }
+
+  startMaiBotHost(): Promise<ServiceDescriptor> {
+    const current = this.getState("maibot");
+    if (current.status === "stopping") return Promise.reject(new Error("MaiBot 宿主正在关闭"));
+    if (current.status === "running" && this.usesHostControls(current)) {
+      return Promise.resolve(this.toDescriptor(this.getDefinition("maibot"), current));
+    }
+    return this.prepareMaiBotWebui("host");
+  }
+
+  async captureMaiBotHostRunState(): Promise<MaiBotHostRunState | undefined> {
+    const state = this.getState("maibot");
+    if (!state.hostOnly) return undefined;
+    if (this.hostActionPending || !state.managed || state.status !== "running" || state.health !== "ready") {
+      throw new Error("宿主仍在准备或处理实例操作，请稍后更新");
+    }
+    const context = this.hostContextKey(), instances = await this.hostClient.status();
+    const expected = this.isMacWorkspace() ? await readActiveWorkspaceBots(this.paths.maibotRoot, this.maiBotPythonPath()) : undefined;
+    if (!this.isCurrentHost(state, context)) throw new Error("宿主在记录更新前状态时改变，请重新操作");
+    if (new Set(instances.map(bot => bot.id)).size !== instances.length ||
+      instances.some(bot => !/^[a-f0-9]{32}$/u.test(bot.id) || bot.status === "starting" || bot.status === "stopping")) {
+      throw new Error("实例仍在启动或停止，或清单无效，请稍后更新");
+    }
+    if (expected && (instances.length !== expected.length || expected.some(bot => !instances.some(row => row.id === bot.id)) ||
+      instances.some(bot => bot.status === "running" && !expected.some(row => row.id === bot.id && row.desiredState === "running")))) {
+      throw new Error("实际运行清单与受控工作区不符，未停止或更新原环境");
+    }
+    return { root: this.paths.maibotRoot, hostOnly: true,
+      runningBotIds: instances.filter(bot => bot.status === "running").map(bot => bot.id).sort() };
+  }
+
+  async startMaiBotWithRunState(saved?: MaiBotHostRunState): Promise<ServiceDescriptor> {
+    if (!saved) return this.start("maibot");
+    const ids = [...saved.runningBotIds];
+    if (saved.root !== this.paths.maibotRoot || saved.hostOnly !== true || new Set(ids).size !== ids.length ||
+      ids.some(id => !/^[a-f0-9]{32}$/u.test(id))) throw new Error("更新前的宿主运行状态无效，未启动其他实例");
+    await this.start("maibot", true, "host");
+    if (!this.getState("maibot").hostOnly) throw new Error("宿主未按更新前模式启动，已取消恢复 Bot");
+    if (!ids.length) return this.toDescriptor(this.getDefinition("maibot"), this.getState("maibot"));
+    return this.operationLock.serviceStart(async () => {
+      if (this.hostActionPending) throw new Error("正在处理麦麦实例操作");
+      this.hostActionPending = true;
+      const state = this.getState("maibot"), context = this.hostContextKey();
+      const assertCurrent = (): void => {
+        this.operationLock.assertCanStart();
+        if (!state.hostOnly || !this.isCurrentHost(state, context)) throw new Error("恢复运行状态时宿主已停止或替换");
+      };
+      try {
+        const deadline = Date.now() + STARTUP_HEALTH_TIMEOUT_MS;
+        for (;;) {
+          assertCurrent();
+          if (await this.areReadyPortsOpen(this.getDefinition("maibot"))) break;
+          if (Date.now() >= deadline) throw new Error("宿主尚未就绪，无法恢复更新前的 Bot");
+          await new Promise(resolve => setTimeout(resolve, 250));
+        }
+        assertCurrent();
+        const instances = await this.hostClient.status();
+        assertCurrent();
+        if (ids.some(id => !instances.some(bot => bot.id === id))) throw new Error("更新前运行的 Bot 不在当前工作区，未启动其他 Bot");
+        for (const id of ids) {
+          assertCurrent();
+          await this.hostClient.control("start", id);
+        }
+        assertCurrent();
+        return this.toDescriptor(this.getDefinition("maibot"), this.getState("maibot"));
+      } finally {
+        this.hostActionPending = false;
+        void this.refreshMaiBotInstances();
+      }
+    });
+  }
+
+  prepareMaiBotWebui(mode: "host" | "detect" = "detect"): Promise<ServiceDescriptor> {
+    this.hostStart ??= this.start("maibot", true, mode).finally(() => {
+      this.hostStart = undefined;
+    });
+    return this.hostStart;
+  }
+
+  selectMaiBotInstance(botId: string | null): void {
+    if (!this.hostCapable || this.selectedHostBotId === botId) return;
+    this.selectedHostBotId = botId;
+    this.emit("snapshot", this.snapshot());
+  }
+
+  private selectedMaiBotInstance(): MaiBotInstanceStatus | null {
+    if (this.selectedHostBotId !== undefined) {
+      return this.hostInstances.find((instance) => instance.id === this.selectedHostBotId) ?? null;
+    }
+    return this.hostInstances.length === 1 ? this.hostInstances[0] : null;
+  }
+
+  private refreshMaiBotInstances(): Promise<void> {
+    const state = this.getState("maibot");
+    if (this.hostActionPending || !this.usesHostControls(state) || state.status !== "running" || state.health !== "ready") return Promise.resolve();
+    const context = this.hostContextKey();
+    this.hostStatusRequest ??= this.hostClient.status().then((instances) => {
+      if (!this.isCurrentHost(state, context)) return;
+      this.hostStatusError = undefined;
+      if (JSON.stringify(this.hostInstances) === JSON.stringify(instances)) return;
+      this.hostInstances = instances;
+      this.emit("snapshot", this.snapshot());
+    }).catch((error: unknown) => {
+      if (!this.isCurrentHost(state, context)) return;
+      const message = String(error);
+      if (message !== this.hostStatusError) this.logs.append("maibot", "system", `读取实例状态失败：${message}`);
+      this.hostStatusError = message;
+      if (this.hostInstances.length === 0) return;
+      this.hostInstances = [];
+      this.emit("snapshot", this.snapshot());
+    }).finally(() => { this.hostStatusRequest = undefined; });
+    return this.hostStatusRequest;
+  }
+
+  async runLauncherAction(serviceId: ServiceId, action: "start" | "stop" | "restart", expectedBotId?: string): Promise<ServiceDescriptor> {
+    if (serviceId !== "maibot") return this[action](serviceId);
+    const mode = await this.detectMaiBotLaunchMode();
+    if (mode === "legacy") return this[action](serviceId);
+    if (mode === undefined) {
+      if (action !== "start") return this[action](serviceId);
+      const service = await this.prepareMaiBotWebui();
+      if (!service.maibotHost) return service;
+    }
+    return this.operationLock.serviceStart(async () => {
+      if (this.hostActionPending) throw new Error("正在处理麦麦实例操作");
+      this.hostActionPending = true;
+      try {
+        await this.hostStatusRequest;
+        const host = this.getState("maibot");
+        const context = this.hostContextKey();
+        const assertCurrent = (): void => {
+          this.operationLock.assertCanStart();
+          if (!this.isCurrentHost(host, context)) throw new Error("MaiBot 宿主已停止或替换，请重新操作");
+        };
+        if (!this.usesHostControls(host) || host.status !== "running" || !await this.areReadyPortsOpen(this.getDefinition("maibot"), 20_000)) {
+          throw new Error("MaiBot 宿主尚未就绪");
+        }
+        assertCurrent();
+        const selectedId = this.selectedHostBotId;
+        const instances = await this.hostClient.status();
+        assertCurrent();
+        if (this.selectedHostBotId !== selectedId) throw new Error("当前麦麦实例已切换，请重新操作");
+        const target = selectedId === undefined
+          ? (instances.length === 1 ? instances[0] : undefined)
+          : instances.find((instance) => instance.id === selectedId);
+        if (!target) throw new Error("请先在 WebUI 中选择要操作的麦麦实例");
+        if (expectedBotId !== undefined && target.id !== expectedBotId) throw new Error("当前麦麦实例已切换，请重新操作");
+        const updated = await this.hostClient.control(action, target.id);
+        assertCurrent();
+        this.hostInstances = instances.map((instance) => instance.id === updated.id ? updated : instance);
+        this.emit("snapshot", this.snapshot());
+        return this.toDescriptor(this.getDefinition("maibot"), this.getState("maibot"));
+      } finally {
+        this.hostActionPending = false;
+        void this.refreshMaiBotInstances();
+      }
+    });
+  }
+
+  async runLauncherGroupAction(action: "start" | "stop"): Promise<ServiceDescriptor[]> {
+    const mode = await this.detectMaiBotLaunchMode();
+    if (mode === "legacy" || (mode === undefined && action === "stop")) {
+      return action === "start" ? this.startAll() : this.stopAll();
+    }
+    const service = await this.runLauncherAction("maibot", action);
+    if (mode === undefined && action === "start" && !service.maibotHost &&
+      this.initManager.getQqProtocolSync() !== "official" && !this.requestMissingQqAccount()) {
+      await this.start("napcat");
+    }
+    return this.snapshot();
+  }
+
   async startAll(): Promise<ServiceDescriptor[]> {
     this.operationLock.assertCanStart();
     const missingAccount = this.requestMissingQqAccount();
-    const serviceIds: ServiceId[] = missingAccount || this.initManager.getQqProtocolSync() === "official" ? ["maibot"] : ["napcat", "maibot"];
+    const serviceIds: ServiceId[] = componentPolicy(this.initManager.platform).coreOnly || missingAccount || this.initManager.getQqProtocolSync() === "official" ? ["maibot"] : ["napcat", "maibot"];
     const failures: string[] = [];
     for (const serviceId of serviceIds) {
       try {
@@ -519,6 +769,7 @@ export class ServiceManager extends EventEmitter {
   }
 
   async shutdownAll(timeoutMs = STOP_FORCE_AFTER_MS + 2_000): Promise<ServiceDescriptor[]> {
+    if(this.isMacWorkspace())timeoutMs=Math.max(timeoutMs,82000);
     await this.stopAll();
 
     const startedAt = Date.now();
@@ -530,6 +781,7 @@ export class ServiceManager extends EventEmitter {
           state.status !== "error",
       );
       if (!running) {
+        await this.finishWorkspaceStop();
         return this.snapshot();
       }
 
@@ -539,28 +791,49 @@ export class ServiceManager extends EventEmitter {
     for (const serviceId of ["maibot", "napcat"] as ServiceId[]) {
       await this.kill(serviceId);
     }
+    await this.finishWorkspaceStop();
     return this.snapshot();
   }
 
-  async restart(serviceId: ServiceId): Promise<ServiceDescriptor> {
+  async stopAndWait(serviceId: ServiceId): Promise<ServiceDescriptor> {
     await this.stop(serviceId);
+    if (process.platform === "darwin") {
+      const live = () => this.pty.list().some(session => session.id === serviceSessionId(serviceId) && isLivePtyStatus(session.status));
+      const deadline = Date.now() + (serviceId==="maibot"&&this.isMacWorkspace()?82000:STOP_FORCE_AFTER_MS+2000);
+      while (live() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
+      if (live()) {
+        await this.kill(serviceId);
+        const forceDeadline = Date.now() + 2_000;
+        while (live() && Date.now() < forceDeadline) await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      if (live()) throw new Error("旧服务尚未退出，已取消重启，避免产生重复进程。");
+    }
     if (serviceId === "maibot") {
       await this.pythonDependencyManager?.waitForStartupUpgradeIdle();
+      await this.finishWorkspaceStop();
     }
+    return this.snapshot().find(service => service.id === serviceId)!;
+  }
+
+  async restart(serviceId: ServiceId): Promise<ServiceDescriptor> {
+    await this.stopAndWait(serviceId);
     return this.start(serviceId);
   }
 
-  start(serviceId: ServiceId, resetRestartAttempts = true): Promise<ServiceDescriptor> {
-    return this.operationLock.serviceStart(() => this.startUnlocked(serviceId, resetRestartAttempts));
+  start(serviceId: ServiceId, resetRestartAttempts = true, launchMode?: "host" | "detect"): Promise<ServiceDescriptor> {
+    return this.operationLock.serviceStart(() => this.startUnlocked(serviceId, resetRestartAttempts, launchMode));
   }
 
-  private async startUnlocked(serviceId: ServiceId, resetRestartAttempts: boolean): Promise<ServiceDescriptor> {
+  private async startUnlocked(serviceId: ServiceId, resetRestartAttempts: boolean, launchMode?: "host" | "detect"): Promise<ServiceDescriptor> {
+    if(serviceId==="maibot"&&this.isMacWorkspace()&&this.initManager.readMaiBotWebUiEndpointSync().fallbackUsed)throw new Error("宿主HTTP设定损坏；未启动Core，请从GUI恢复配对资料");
+    if (serviceId === "napcat") requireLocalProtocol(this.initManager.platform);
     if (serviceId === "napcat" && this.snowLumaPasswordSaveInProgress) {
       throw new Error("正在保存 SnowLuma WebUI 密码，请稍后再启动 QQ 后端。");
     }
     this.definitions = this.createDefinitions();
     let definition = this.getDefinition(serviceId);
     const state = this.getState(serviceId);
+    if (state.status === "stopping") return this.toDescriptor(definition, state);
     const sessionId = serviceSessionId(serviceId);
     const existingSession = this.pty.list().find((session) => session.id === sessionId);
 
@@ -594,12 +867,14 @@ export class ServiceManager extends EventEmitter {
         pid: existingSession.pid,
         terminalMode: "embedded",
         ptySessionId: existingSession.id,
+        startupHealthDeadline: serviceId === "maibot" && process.platform === "darwin" ? Date.now() + STARTUP_HEALTH_TIMEOUT_MS : undefined,
         detail: `已接管现有 PTY 会话，PID ${existingSession.pid ?? "未知"}`,
       });
       return this.toDescriptor(definition, this.getState(serviceId));
     }
 
     let resolved: ResolvedServiceCommand;
+    let hostOnly = false;
     try {
       if (serviceId === "maibot" && isMaiBotPackageMode(this.paths)) {
         this.setState(serviceId, { ...state, status: "starting", desired: true, detail: "正在准备 MaiBot PyPI 环境" });
@@ -612,13 +887,30 @@ export class ServiceManager extends EventEmitter {
         this.definitions = this.createDefinitions();
         definition = this.getDefinition(serviceId);
       }
-      resolved = await this.resolveStartCommand(definition);
+      const mode = serviceId === "maibot" && (launchMode !== undefined || this.isMacWorkspace())
+        ? await this.detectMaiBotLaunchMode() : undefined;
+      hostOnly = serviceId === "maibot" && launchMode !== undefined && mode === "host";
+      if (launchMode === "host" && !hostOnly) throw new Error("当前 MaiBot 不支持只启动宿主");
+      resolved = hostOnly ? this.resolveHostStartCommand(definition) : await this.resolveStartCommand(definition);
+      if(serviceId==="maibot"&&this.isMacWorkspace()&&resolved.customized)throw new Error("宿主模式需使用OneKey受控启动指令；自订指令已保留但本次不执行");
       if (serviceId === "maibot" && isMaiBotPackageMode(this.paths) && resolved.customized && /\bbot\.py\b/iu.test(resolved.commandLine)) {
         throw new Error("当前自定义命令仍使用 bot.py，请恢复 MaiBot 默认启动命令后启动 PyPI 实例");
       }
       this.assertRequiredPaths(definition, resolved.requiredPaths);
+      if (serviceId === "maibot" && componentPolicy(this.initManager.platform).coreOnly && readMaiBotDeployment(this.paths.maibotRoot) && !this.isMacWorkspace()) {
+        await assertCorePortsAvailable(this.paths.maibotRoot, join(activePythonEnvironmentRoot(this.paths), "bin", "python3.13"));
+        if (!this.getState(serviceId).desired) return this.toDescriptor(definition, this.getState(serviceId));
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      const current = this.getState(serviceId);
+      // stop() can cancel a pending package install before a PTY exists. Its
+      // expected rejection must not overwrite the user's stopped state or make
+      // startAll report a failure dialog.
+      if (current !== state && current.status === "stopped" && !current.desired && !current.ptySessionId) {
+        this.logs.append(serviceId, "system", `preparation cancelled before PTY session was created: ${message}`);
+        return this.toDescriptor(definition, current);
+      }
       this.logs.append(serviceId, "system", `start failed: ${message}`);
       this.setState(serviceId, {
         ...state,
@@ -637,8 +929,11 @@ export class ServiceManager extends EventEmitter {
     let displayCommand = resolved.command ?? [resolved.commandLine];
     const dynamicUrl = await this.resolveServiceUrl(definition.id, definition.url);
 
+    if (hostOnly) this.hostInstances = [];
     this.setState(serviceId, {
       ...state,
+      hostOnly,
+      hostUiReady: false,
       status: "starting",
       health: "checking",
       desired: true,
@@ -647,7 +942,7 @@ export class ServiceManager extends EventEmitter {
       error: undefined,
       detail: `\u6b63\u5728\u542f\u52a8 ${definition.name} PTY`,
       stoppedAt: undefined,
-      terminalMode: this.shouldUseEmbeddedTerminal() ? "embedded" : "external",
+      terminalMode: hostOnly || this.shouldUseEmbeddedTerminal() ? "embedded" : "external",
       pid: undefined,
       ptySessionId: undefined,
       command: displayCommand,
@@ -673,48 +968,49 @@ export class ServiceManager extends EventEmitter {
         this.logs.append("maibot", "system", `local dashboard enabled: ${LOCAL_DASHBOARD_ENV_NAME}=1`);
       }
       if (usePythonEnvironment && this.pythonDependencyManager) {
-        this.setState("maibot", {
-          ...this.getState("maibot"),
-          detail: "\u6b63\u5728\u68c0\u67e5 MaiBot \u542f\u52a8\u4f9d\u8d56\uff0c\u5b8c\u6210\u540e\u4f1a\u542f\u52a8 PTY",
-        });
-        this.logs.append("maibot", "system", "startup dependency upgrade: checking MaiBot dependencies in portable Python environment");
-        const dependencyUpgradeStartedAt = Date.now();
-        const dependencyUpgradeHeartbeat = setInterval(() => {
-          const elapsedSeconds = Math.round((Date.now() - dependencyUpgradeStartedAt) / 1000);
-          this.logs.append("maibot", "system", `startup dependency upgrade still running (${elapsedSeconds}s)`);
-        }, 15_000);
-        const upgradeResult = await this.pythonDependencyManager
-          .upgradeStartupDependencies((line) => {
-            this.logs.append("maibot", "system", `startup dependency upgrade: ${line}`);
-          })
-          .finally(() => clearInterval(dependencyUpgradeHeartbeat));
-        this.logs.append(
-          "maibot",
-          "system",
-          `startup dependency upgrade completed: ${upgradeResult.sourceFile} -> ${upgradeResult.targetDir}`,
-        );
-        this.definitions = this.createDefinitions();
-        definition = this.getDefinition(serviceId);
-        resolved = await this.resolveStartCommand(definition);
-        this.assertRequiredPaths(definition, resolved.requiredPaths);
-        displayCommand = resolved.command ?? [resolved.commandLine];
-        if (!this.getState("maibot").desired) {
-          return this.toDescriptor(definition, this.getState("maibot"));
+        let dependencyUpgradeHeartbeat: ReturnType<typeof setInterval> | undefined;
+        let lastDependencyOutputAt = Date.now();
+        let nextIdleNoticeAt = lastDependencyOutputAt + 30_000;
+        const upgradeResult = await this.pythonDependencyManager.upgradeStartupDependencies((line) => {
+          if (!dependencyUpgradeHeartbeat) return;
+          lastDependencyOutputAt = Date.now();
+          nextIdleNoticeAt = lastDependencyOutputAt + 30_000;
+          this.logs.append("maibot", "system", `startup dependency upgrade: ${line}`);
+        }, () => {
+          this.setState("maibot", { ...this.getState("maibot"), detail: "正在检查 MaiBot 启动依赖" });
+          this.logs.append("maibot", "system", "startup dependency upgrade: checking MaiBot dependencies in portable Python environment");
+          dependencyUpgradeHeartbeat = setInterval(() => {
+            const now = Date.now();
+            if (now < nextIdleNoticeAt) return;
+            const idleSeconds = Math.floor((now - lastDependencyOutputAt) / 1000);
+            this.logs.append("maibot", "system", `依赖检查已 ${idleSeconds} 秒没有新输出，仍在等待 pip 响应。`);
+            nextIdleNoticeAt = now + 30_000;
+          }, 15_000);
+        }).finally(() => clearInterval(dependencyUpgradeHeartbeat));
+        if (!this.getState("maibot").desired) return this.toDescriptor(definition, this.getState("maibot"));
+        if (dependencyUpgradeHeartbeat) {
+          this.logs.append("maibot", "system", `startup dependency upgrade completed: ${upgradeResult.sourceFile} -> ${upgradeResult.targetDir}`);
+          this.definitions = this.createDefinitions();
+          definition = this.getDefinition(serviceId);
+          resolved = hostOnly ? this.resolveHostStartCommand(definition) : await this.resolveStartCommand(definition);
+          this.assertRequiredPaths(definition, resolved.requiredPaths);
+          displayCommand = resolved.command ?? [resolved.commandLine];
+          this.setState("maibot", {
+            ...this.getState("maibot"),
+            detail: "依赖检查完成，正在启动 MaiBot Core",
+            command: displayCommand,
+            cwd: resolved.cwd,
+          });
         }
-        this.setState("maibot", {
-          ...this.getState("maibot"),
-          detail: "\u4f9d\u8d56\u68c0\u67e5\u5b8c\u6210\uff0c\u6b63\u5728\u542f\u52a8 MaiBot Core PTY",
-          command: displayCommand,
-          cwd: resolved.cwd,
-        });
       }
       if (serviceId === "maibot") {
         const git = await this.initManager.getGitPath();
         if (git) {
           mergedEnv.PATH = [dirname(git), mergedEnv.PATH ?? process.env.PATH ?? process.env.Path ?? ""].join(delimiter);
           mergedEnv.GIT_PYTHON_GIT_EXECUTABLE = git;
+          if (process.platform === "darwin") mergedEnv.GIT_EXEC_PATH = join(dirname(git), "../libexec/git-core");
         }
-        this.logs.append("maibot", "system", git ? `Git executable: ${git}` : "Git unavailable: bundled and system Git checks failed");
+        this.logs.append("maibot", "system", git ? `Git executable: ${git}` : "Git unavailable: official plugin installation and updates require the bundled Git runtime");
       }
       this.logs.append(
         serviceId,
@@ -722,7 +1018,7 @@ export class ServiceManager extends EventEmitter {
         `start: ${resolved.commandLine} cwd=${resolved.cwd}${resolved.customized ? " customized=true" : ""}`,
       );
       const useCommandLine = !resolved.command;
-      if (!this.shouldUseEmbeddedTerminal()) {
+      if (!hostOnly && !this.shouldUseEmbeddedTerminal()) {
         const child = this.startExternalTerminal(definition, resolved, mergedEnv);
         this.setState(serviceId, {
           ...this.getState(serviceId),
@@ -736,6 +1032,7 @@ export class ServiceManager extends EventEmitter {
           cwd: resolved.cwd,
           detail: "\u5916\u90e8 Windows \u7ec8\u7aef\u5df2\u6253\u5f00\uff0c\u6b63\u5728\u68c0\u6d4b\u670d\u52a1\u7aef\u53e3",
           startedAt: Date.now(),
+          startupHealthDeadline: serviceId === "maibot" && process.platform === "darwin" ? Date.now() + STARTUP_HEALTH_TIMEOUT_MS : undefined,
         });
 
         void this.waitUntilReady(definition);
@@ -765,6 +1062,7 @@ export class ServiceManager extends EventEmitter {
         cwd: resolved.cwd,
         detail: "PTY \u5df2\u542f\u52a8\uff0c\u6b63\u5728\u68c0\u6d4b\u670d\u52a1\u7aef\u53e3",
         startedAt: Date.now(),
+        startupHealthDeadline: serviceId === "maibot" && process.platform === "darwin" ? Date.now() + STARTUP_HEALTH_TIMEOUT_MS : undefined,
       });
 
       void this.waitUntilReady(definition);
@@ -805,7 +1103,26 @@ export class ServiceManager extends EventEmitter {
   async stop(serviceId: ServiceId): Promise<ServiceDescriptor> {
     if (serviceId === "maibot") this.initManager.cancelMaiBotInstall();
     const definition = this.getDefinition(serviceId);
-    const state = this.getState(serviceId);
+    let state = this.getState(serviceId);
+    const isWorkspaceHost = serviceId === "maibot" && this.isMacWorkspace();
+    if (isWorkspaceHost && state.status !== "stopping" && state.pid && !this.workspaceStopTree.length) {
+      const tree = await macOwnedProcessTree(state.pid);
+      const current = this.getState(serviceId);
+      // Process discovery yields. A second stop, exit, or replacement may have
+      // completed while ps was running. Never signal a new session for this request.
+      if (current.pid !== state.pid || current.startedAt !== state.startedAt || current.ptySessionId !== state.ptySessionId) {
+        return this.toDescriptor(definition, current);
+      }
+      if (!this.workspaceStopTree.length) this.workspaceStopTree = tree;
+      state = current;
+    }
+    // An exited process can still have a watchdog restart queued. Revoke it
+    // before every early return, including the no-PTY path used by rollback.
+    this.clearRestartTimer(state);
+    // App quit calls stopAll before shutdownAll. A second Ctrl-C can interrupt
+    // the Host's graceful Bot cleanup; keep the first signal and its deadline.
+    if (isWorkspaceHost && state.status === "stopping") return this.toDescriptor(definition, state);
+    const stopDelay = isWorkspaceHost ? 80_000 : STOP_FORCE_AFTER_MS;
     if (!state.ptySessionId && state.status === "starting") {
       const cancelledDependencyUpdate =
         serviceId === "maibot" ? (this.pythonDependencyManager?.cancelStartupUpgrade() ?? false) : false;
@@ -825,8 +1142,21 @@ export class ServiceManager extends EventEmitter {
       return this.stopExternalTerminal(definition, state, false);
     }
     if (!state.ptySessionId || state.status === "stopped") {
+      this.setState(serviceId, {
+        ...state,
+        status: "stopped",
+        health: "unknown",
+        managed: false,
+        desired: false,
+        pid: undefined,
+        ptySessionId: undefined,
+        error: undefined,
+        detail: "已停止",
+        stoppedAt: Date.now(),
+      });
       await this.restoreMacNapCatQqPatch(serviceId, "stop requested while service is not running");
-      return this.toDescriptor(definition, state);
+      if(serviceId==="maibot")await this.finishWorkspaceStop();
+      return this.toDescriptor(definition, this.getState(serviceId));
     }
 
     this.setState(serviceId, {
@@ -839,7 +1169,27 @@ export class ServiceManager extends EventEmitter {
     this.clearRestartTimer(state);
 
     try {
-      this.pty.stop({ sessionId: state.ptySessionId, forceAfterMs: STOP_FORCE_AFTER_MS });
+      let requested = false;
+      if (isWorkspaceHost && this.pythonDependencyManager) {
+        const controlStartedAt = Date.now();
+        this.logs.append(serviceId, "system", `Host shutdown control started (pid ${state.pid})`);
+        try {
+          // The official control request lets HostMaintenance.finish drain
+          // exports before releasing run.lock; no terminal interrupt is needed.
+          await this.pythonDependencyManager.execute(["-I", "-m", "src.cli.tool", "host", "shutdown", "--directory", this.paths.maibotRoot], () => {});
+          requested = true;
+        } catch { /* A failed control request may fall back only for the original PTY. */ }
+        const current = this.getState(serviceId);
+        if (current.status !== "stopping" || current.pid !== state.pid ||
+            current.ptySessionId !== state.ptySessionId || current.startedAt !== state.startedAt) {
+          return this.toDescriptor(definition, current);
+        }
+        const controlElapsedMs = Date.now() - controlStartedAt;
+        this.logs.append(serviceId, "system", requested
+          ? `Host shutdown control completed in ${controlElapsedMs}ms (pid ${state.pid}); waiting for managed process exit`
+          : `Host shutdown control unavailable after ${controlElapsedMs}ms (pid ${state.pid}); falling back to the managed PTY stop`);
+      }
+      if (!requested) this.pty.stop({ sessionId: state.ptySessionId, forceAfterMs: stopDelay });
     } catch (error) {
       this.logs.append(serviceId, "system", `soft stop failed: ${String(error)}`);
       this.setState(serviceId, {
@@ -855,10 +1205,11 @@ export class ServiceManager extends EventEmitter {
     }
 
     const nextState = this.getState(serviceId);
+    if (nextState.status === "stopped" || !nextState.ptySessionId) return this.toDescriptor(definition, nextState);
     this.clearStopTimer(nextState);
     nextState.stopTimer = setTimeout(() => {
       void this.kill(serviceId);
-    }, STOP_FORCE_AFTER_MS + 500);
+    }, stopDelay + 500);
     this.states.set(serviceId, nextState);
     await this.restoreMacNapCatQqPatch(serviceId, "stop requested");
     return this.toDescriptor(definition, nextState);
@@ -868,6 +1219,7 @@ export class ServiceManager extends EventEmitter {
     if (serviceId === "maibot") this.initManager.cancelMaiBotInstall();
     const definition = this.getDefinition(serviceId);
     const state = this.getState(serviceId);
+    if(serviceId==="maibot"&&this.isMacWorkspace()&&state.pid&&!this.workspaceStopTree.length)this.workspaceStopTree=await macOwnedProcessTree(state.pid);
     if (state.terminalMode === "external" && state.pid) {
       return this.stopExternalTerminal(definition, state, true);
     }
@@ -890,6 +1242,7 @@ export class ServiceManager extends EventEmitter {
         return this.toDescriptor(definition, this.getState(serviceId));
       }
       await this.restoreMacNapCatQqPatch(serviceId, "force kill requested while service is not running");
+      if(serviceId==="maibot")await this.finishWorkspaceStop();
       return this.toDescriptor(definition, state);
     }
 
@@ -917,6 +1270,7 @@ export class ServiceManager extends EventEmitter {
     }
 
     await this.restoreMacNapCatQqPatch(serviceId, "force kill requested");
+    if(serviceId==="maibot")await this.finishWorkspaceStop();
     return this.toDescriptor(definition, this.getState(serviceId));
   }
 
@@ -928,18 +1282,26 @@ export class ServiceManager extends EventEmitter {
     for (const definition of this.definitions) {
       const state = this.getState(definition.id);
       const dynamicUrl = await this.resolveServiceUrl(definition.id, definition.url);
+      // PTY exit/start/stop events can replace this state while I/O is pending.
+      // A probe for an older lifecycle must never resurrect that lifecycle.
+      if (this.getState(definition.id) !== state) continue;
       if (state.managed && state.status === "running") {
         const ready = await this.areReadyPortsOpen(definition);
+        if (this.getState(definition.id) !== state) continue;
         const healthFailures = ready ? 0 : (state.healthFailures ?? 0) + 1;
+        const initializing = !ready && Date.now() < (state.startupHealthDeadline ?? 0);
         this.setState(definition.id, {
           ...state,
-          health: ready ? "ready" : healthFailures >= 3 ? "unreachable" : "checking",
+          hostUiReady: state.hostUiReady || (ready && definition.id === "maibot" && this.hostCapable && this.isMacWorkspace()),
+          health: ready ? "ready" : !initializing && healthFailures >= 3 ? "unreachable" : "checking",
+          startupHealthDeadline: ready ? undefined : state.startupHealthDeadline,
           healthFailures,
           dynamicUrl,
-          detail: ready ? "服务端口可访问" : healthFailures >= 3 ? "服务端口连续不可达" : state.detail,
+          detail: ready ? (this.isMacWorkspace()&&definition.id==="maibot" ? this.usesHostControls(state) ? "Host Dashboard 已就绪，Bot 状态另行显示" : "Host及预期Bot完整健康检查通过" : "服务端口可访问") : initializing ? (this.isMacWorkspace() ? this.usesHostControls(state) ? "正在等待 Host Dashboard 完成初始化" : "正在等待 Host 与预期 Bot 完成初始化" : "正在等待 MaiBot 完成初始化") : this.workspaceHealth?.error ?? (healthFailures >= 3 ? "服务端口连续不可达" : state.detail),
         });
       } else if (!state.managed && definition.readyPorts.length > 0) {
         const occupied = await this.areReadyPortsOpen(definition);
+        if (this.getState(definition.id) !== state) continue;
         if (occupied) {
           this.setState(definition.id, {
             ...state,
@@ -960,6 +1322,7 @@ export class ServiceManager extends EventEmitter {
         });
       }
     }
+    await this.refreshMaiBotInstances();
     return this.snapshot();
   }
 
@@ -989,10 +1352,14 @@ export class ServiceManager extends EventEmitter {
   }
 
   getTerminalSettings(): TerminalSettings {
-    return this.terminalSettingsStore.get();
+    const settings = this.terminalSettingsStore.get();
+    return componentPolicy(this.initManager.platform).coreOnly ? { ...settings, useEmbeddedTerminal: true } : settings;
   }
 
   async saveTerminalSettings(settings: TerminalSettings): Promise<TerminalSettings> {
+    if (componentPolicy(this.initManager.platform).coreOnly && settings.useEmbeddedTerminal === false) {
+      throw new UnsupportedPlatformFeatureError("外部 Windows 终端", "macOS Alpha 使用内嵌终端，暂不支持外部终端。");
+    }
     const nextSettings = await this.terminalSettingsStore.set(settings);
     this.emit("snapshot", this.snapshot());
     return nextSettings;
@@ -1009,6 +1376,12 @@ export class ServiceManager extends EventEmitter {
   }
 
   reloadRuntimePaths(): void {
+    this.hostRuntimeRevision++;
+    this.hostCapable = false;
+    this.hostInstances = [];
+    this.selectedHostBotId = undefined;
+    this.hostStatusError = undefined;
+    this.workspaceHealth=undefined;
     this.snowLumaWebuiAuth = new SnowLumaWebuiAuth(this.paths.snowlumaRoot, this.paths.protocolSettingsRoot ?? this.paths.userDataRoot);
     this.definitions = this.createDefinitions();
     this.emit("snapshot", this.snapshot());
@@ -1027,7 +1400,7 @@ export class ServiceManager extends EventEmitter {
   }
 
   private async restoreMacNapCatQqPatch(serviceId: ServiceId, reason: string): Promise<void> {
-    if (serviceId !== "napcat" || process.platform !== "darwin") {
+    if (serviceId !== "napcat" || process.platform !== "darwin" || componentPolicy(this.initManager.platform).coreOnly) {
       return;
     }
 
@@ -1044,9 +1417,31 @@ export class ServiceManager extends EventEmitter {
     }
   }
 
-  private createDefinitions(): ServiceDefinition[] {
+  private maiBotPythonPath(): string {
     const portablePython = this.pythonDependencyManager?.getPythonPath();
-    const python = portablePython && existsSync(portablePython) ? portablePython : this.initManager.getPythonPath();
+    return portablePython && existsSync(portablePython) ? portablePython : this.initManager.getPythonPath();
+  }
+
+  private resolveHostStartCommand(definition: ServiceDefinition): ResolvedServiceCommand {
+    // The Mac entry retains official transfer leases and paired-update guards.
+    // Calling the raw upstream CLI here would bypass that existing boundary.
+    const macWorkspace = this.isMacWorkspace();
+    const entry = join(this.paths.runtimeRoot, "../macos-update/host-entry.py");
+    const command = macWorkspace ? this.macWorkspaceLaunchCommand(true) : this.hostClient.launchCommand();
+    return {
+      command, cwd: definition.cwd, commandLine: command.map(quoteCommandPart).join(" "),
+      requiredPaths: [command[0], definition.cwd, ...(macWorkspace ? [entry] : [])], customized: false,
+    };
+  }
+
+  private macWorkspaceLaunchCommand(hostOnly = false): string[] {
+    return [this.maiBotPythonPath(), "-B", "-I", "-X", "utf8",
+      join(this.paths.runtimeRoot, "../macos-update/host-entry.py"),
+      ...(hostOnly ? ["--host-only"] : []), this.paths.maibotRoot];
+  }
+
+  private createDefinitions(): ServiceDefinition[] {
+    const python = this.maiBotPythonPath();
     const maibotRoot = this.paths.maibotRoot;
     const maibotWebUi = this.initManager.readMaiBotWebUiEndpointSync();
     const napcatRoot = this.paths.napcatRoot;
@@ -1068,6 +1463,7 @@ export class ServiceManager extends EventEmitter {
       {
         id: "maibot",
         name: "MaiBot Core",
+        readyHost: maibotWebUi.host.replace(/^\[|\]$/gu, ""),
         port: maibotWebUi.port,
         ports: [maibotWebUi.port],
         url: maibotWebUi.url,
@@ -1078,10 +1474,12 @@ export class ServiceManager extends EventEmitter {
         defaultRequiredPaths: isMaiBotPackageMode(this.paths) ? [python, maibotRoot] : [python, maibotRoot, join(maibotRoot, "bot.py")],
         conflictPorts: [maibotWebUi.port],
         readyPorts: [maibotWebUi.port],
-        buildDefaultCommand: async () => isMaiBotPackageMode(this.paths)
-          ? [python, "-I", "-X", "utf8", "-m", "src.cli.tool", "run", "--directory", maibotRoot] : [python, "bot.py"],
-        buildDefaultCommandLine: async () => isMaiBotPackageMode(this.paths)
-          ? `${quoteCommandPart(python)} -I -X utf8 -m src.cli.tool run --directory ${quoteCommandPart(maibotRoot)}` : `${quoteCommandPart(python)} bot.py`,
+        buildDefaultCommand: async () => this.isMacWorkspace()
+          ? this.macWorkspaceLaunchCommand()
+          : isMaiBotPackageMode(this.paths) ? [python, "-I", "-X", "utf8", "-m", "src.cli.tool", "run", "--directory", maibotRoot] : [python, "bot.py"],
+        buildDefaultCommandLine: async () => this.isMacWorkspace()
+          ? this.macWorkspaceLaunchCommand().map(quoteCommandPart).join(" ")
+          : isMaiBotPackageMode(this.paths) ? `${quoteCommandPart(python)} -I -X utf8 -m src.cli.tool run --directory ${quoteCommandPart(maibotRoot)}` : `${quoteCommandPart(python)} bot.py`,
       },
       {
         id: "napcat",
@@ -1224,6 +1622,9 @@ export class ServiceManager extends EventEmitter {
     this.externalProcesses.delete(serviceId);
     const shouldRestart = Boolean(current.desired && current.status !== "stopping");
     const stoppedByRequest = current.status === "stopping" || !current.desired;
+    if (!stoppedByRequest && serviceId === "maibot" && current.health !== "ready") {
+      void this.pythonDependencyManager?.invalidateStartupDependencies();
+    }
     this.logs.append(serviceId, "system", `external terminal exit: code=${code ?? "null"} signal=${signal ?? "null"}`);
     void this.restoreMacNapCatQqPatch(serviceId, "external terminal exited");
     this.setState(serviceId, {
@@ -1293,19 +1694,29 @@ export class ServiceManager extends EventEmitter {
       return;
     }
 
-    const ready = await this.areReadyPortsOpen(definition, 20_000);
+    const initial = this.getState(definition.id);
+    const ready = await this.areReadyPortsOpen(definition, STARTUP_HEALTH_TIMEOUT_MS);
     const state = this.getState(definition.id);
-    if (state.status !== "running") {
+    if (state.status !== "running" || state.pid !== initial.pid || state.ptySessionId !== initial.ptySessionId || state.startedAt !== initial.startedAt) {
       return;
     }
 
+    const dynamicUrl = await this.resolveServiceUrl(definition.id, definition.url);
+    if (this.getState(definition.id) !== state) return;
+    // A listening Host is not yet a healthy Bot. Keep the existing startup
+    // budget until full verification succeeds; refresh still reports a real
+    // failure after the deadline, and steady-state probes get no grace.
+    const initializing = !ready && Date.now() < (state.startupHealthDeadline ?? 0);
     this.setState(definition.id, {
       ...state,
-      health: ready ? "ready" : "unreachable",
+      hostUiReady: state.hostUiReady || (ready && definition.id === "maibot" && this.hostCapable && this.isMacWorkspace()),
+      health: ready ? "ready" : initializing ? "checking" : "unreachable",
+      startupHealthDeadline: ready ? undefined : state.startupHealthDeadline,
       healthFailures: ready ? 0 : (state.healthFailures ?? 0) + 1,
-      detail: ready ? "服务端口可访问" : "PTY 已启动，但端口暂不可访问",
-      dynamicUrl: await this.resolveServiceUrl(definition.id, definition.url),
+      detail: ready ? (definition.id==="maibot"&&this.isMacWorkspace() ? this.usesHostControls(state) ? "Host Dashboard 已就绪，Bot 状态另行显示" : "Host及预期Bot完整健康检查通过" : "服务端口可访问") : initializing ? (this.isMacWorkspace() ? this.usesHostControls(state) ? "正在等待 Host Dashboard 完成初始化" : "正在等待 Host 与预期 Bot 完成初始化" : "正在等待 MaiBot 完成初始化") : this.workspaceHealth?.error ?? "PTY 已启动，但端口暂不可访问",
+      dynamicUrl,
     });
+    if (definition.id === "maibot") await this.refreshMaiBotInstances();
   }
 
   private async areReadyPortsOpen(definition: ServiceDefinition, timeoutMs?: number): Promise<boolean> {
@@ -1314,9 +1725,26 @@ export class ServiceManager extends EventEmitter {
     }
 
     const results = await Promise.all(
-      definition.readyPorts.map((port) => (timeoutMs ? waitForPort(port, timeoutMs) : probePort(port))),
+      definition.readyPorts.map((port) => (timeoutMs ? waitForPort(port, timeoutMs, definition.readyHost) : probePort(port, definition.readyHost))),
     );
-    return results.every(Boolean);
+    if(!results.every(Boolean))return false;
+    if(definition.id==="maibot"&&this.isMacWorkspace()) {
+      const service = this.getState("maibot");
+      const state=readMaiBotDeployment(this.paths.maibotRoot)!;
+      if(this.workspaceHealth?.generation!==state.generation)this.workspaceHealth={generation:state.generation,verify:createLiveWorkspaceVerifier(this.paths,()=>this.initManager.readMaiBotWebUiEndpointSync().url,()=>readActiveWorkspaceBots(this.paths.maibotRoot,this.pythonDependencyManager!.getPythonPath()))};
+      const health = this.workspaceHealth;
+      try {
+        await this.assertMaiBotListenerOwned();
+        if (this.getState("maibot") !== service) return false;
+        if (this.usesHostControls(service)) {
+          await assertWorkspaceDashboardAvailable(() => this.initManager.readMaiBotWebUiEndpointSync().url);
+        } else await health.verify(state.packageVersion);
+        if (this.getState("maibot") !== service || this.workspaceHealth !== health) return false;
+        health.error=undefined;return true;
+      }
+      catch(error){if(this.workspaceHealth === health)health.error=String(error);return false;}
+    }
+    return true;
   }
 
   private async assertPortsFree(definition: ServiceDefinition): Promise<void> {
@@ -1375,6 +1803,13 @@ export class ServiceManager extends EventEmitter {
   }
 
   private async getCommandConfig(definition: ServiceDefinition): Promise<ServiceCommandConfig> {
+    if (definition.id === "maibot" && this.hostCapable) {
+      const { commandLine, cwd } = this.resolveHostStartCommand(definition);
+      return {
+        serviceId: definition.id, serviceName: definition.name, cwd, commandLine,
+        defaultCwd: cwd, defaultCommandLine: commandLine, customized: false,
+      };
+    }
     const override = await this.commandStore.get(definition.id);
     const defaultCommandLine = definition.displayDefaultCommandLine
       ? await definition.displayDefaultCommandLine()
@@ -1475,6 +1910,9 @@ export class ServiceManager extends EventEmitter {
    * If webui.json has not been generated or fields are missing, return the root URL for normal login.
    */
   private async resolveMaiBotUrl(fallback: string): Promise<string> {
+    // macOS authenticates the embedded session using an HttpOnly cookie in the
+    // main process. Never distribute its credential through URL snapshots.
+    if (process.platform === "darwin") return fallback;
     try {
       const { token } = await this.initManager.readMaiBotWebUiToken();
       if (!token) {
@@ -1589,6 +2027,9 @@ export class ServiceManager extends EventEmitter {
     this.clearStopTimer(current);
     const shouldRestart = Boolean(current.desired && current.status !== "stopping");
     const stoppedByRequest = current.status === "stopping" || !current.desired;
+    if (!stoppedByRequest && serviceId === "maibot" && current.health !== "ready") {
+      void this.pythonDependencyManager?.invalidateStartupDependencies();
+    }
     this.logs.append(serviceId, "system", `exit: code=${event.exitCode} signal=${event.signal ?? "null"}`);
     void this.restoreMacNapCatQqPatch(serviceId, "pty exited");
     this.setState(serviceId, {
@@ -1661,6 +2102,9 @@ export class ServiceManager extends EventEmitter {
       return;
     }
 
+    // A PTY resize can arrive while the Host is draining via its control
+    // channel. Only a terminal exit/error can end a pending service stop.
+    if (state.status === "stopping") return;
     this.setState(serviceId, {
       ...state,
       pid: snapshot.pid,
@@ -1714,7 +2158,10 @@ export class ServiceManager extends EventEmitter {
 
     this.clearRestartTimer(state);
     const restartTimer = setTimeout(() => {
-      void this.start(serviceId, false).catch((error: unknown) => {
+      const current = this.getState(serviceId);
+      if (current.restartTimer !== restartTimer || !current.desired || current.status !== "stopped") return;
+      current.restartTimer = undefined;
+      void this.start(serviceId, false, current.hostOnly ? "host" : undefined).catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
         this.logs.append(serviceId, "system", `restart failed: ${message}`);
         this.setState(serviceId, {
@@ -1758,6 +2205,9 @@ export class ServiceManager extends EventEmitter {
 
   private toDescriptor(definition: ServiceDefinition, state: ServiceState): ServiceDescriptor {
     return {
+      legacyDataToolsProblem: definition.id === "maibot" ? this.initManager.getLegacyDataToolsProblem() : undefined,
+      hostTransfersCoordinated: definition.id === "maibot" && this.isMacWorkspace() && hasManagedArchiveBoundary(state, join(this.paths.runtimeRoot, "../macos-update/host-entry.py")) || undefined,
+      support: definition.id === "napcat" ? componentPolicy(this.initManager.platform).protocolSupport : "supported",
       id: definition.id,
       name: definition.name,
       port: definition.port,
@@ -1770,13 +2220,16 @@ export class ServiceManager extends EventEmitter {
       restartAttempts: state.restartAttempts,
       pid: state.pid,
       terminalMode: state.terminalMode,
-      detail: state.detail,
+      detail: definition.id === "napcat" && componentPolicy(this.initManager.platform).coreOnly ? componentPolicy(this.initManager.platform).reason : state.detail,
       cwd: state.cwd ?? definition.cwd,
       command: state.command,
       logPath: this.logs.getServiceLogPath(definition.id),
       startedAt: state.startedAt,
       stoppedAt: state.stoppedAt,
       error: state.error,
+      ...(definition.id === "maibot" && this.hostCapable ? {
+        maibotHost: { instance: state.status === "running" && state.health === "ready" && this.usesHostControls(state) ? this.selectedMaiBotInstance() : null },
+      } : {}),
     };
   }
 }

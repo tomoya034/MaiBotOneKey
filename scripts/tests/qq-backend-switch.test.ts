@@ -1,3 +1,4 @@
+// Windows protocol fixtures run against the Windows policy; no real QQ container is used.
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
@@ -29,7 +30,13 @@ async function fixture() {
   } as RuntimePaths;
   const adapterPath = join(paths.maibotRoot, "plugins", "snowluma-adapter", "config.toml");
   await mkdir(join(paths.maibotRoot, "plugins", "snowluma-adapter"), { recursive: true });
-  const manager = new InitManager(paths);
+  // Installed-client policy: synthetic entry files only, never executed.
+  await mkdir(paths.napcatRoot, { recursive: true });
+  await writeFile(join(paths.napcatRoot, "index.js"), "synthetic existing client");
+  await writeFile(join(paths.napcatRoot, "node.exe"), "synthetic existing runtime");
+  await mkdir(paths.snowlumaRoot, { recursive: true });
+  await writeFile(join(paths.snowlumaRoot, "index.mjs"), "synthetic existing client");
+  const manager = new InitManager(paths, "win32");
   // These tests exercise setup and the actual generated connection files,
   // without requiring bundled binaries or Python dependency discovery.
   manager.ensureServiceReady = async () => [];
@@ -73,9 +80,11 @@ test("start-all reports both service failures after attempting both services", a
   } finally { services.dispose(); }
 });
 
-test("SnowLuma-only payload defaults to SnowLuma and preserves a saved backend", async () => {
+test("a bundled SnowLuma template does not select it, while a saved existing client is preserved", async () => {
   const { paths, manager } = await fixture();
   await mkdir(join(paths.bundledModulesRoot, "SnowLuma"), { recursive: true });
+  expect(manager.getQqBackendSync()).toBe("napcat");
+  await manager.setQqBackend("snowluma");
   expect(manager.getQqBackendSync()).toBe("snowluma");
   await manager.setQqBackend("napcat");
   expect(manager.getQqBackendSync()).toBe("napcat");
@@ -126,7 +135,7 @@ for (const backend of ["napcat", "snowluma"] as const) {
     expect(manager.getMessagePlatformQqAccount()).toBe("2814567326");
     expect(await readFile(configPath, "utf8")).toBe(legacyConfig);
     await writeFile(configPath, '[bot]\nnickname = "test"\n');
-    const restarted = new InitManager(paths);
+    const restarted = new InitManager(paths, "win32");
     expect(restarted.getMessagePlatformQqAccount()).toBe("2814567326");
     expect(restarted.getMessagePlatformQqAccount()).toBe("2814567326");
   });
@@ -168,7 +177,7 @@ test("backend accounts retain separately entered values across protocol switches
   await manager.setQqAccount("654321", undefined, "snowluma");
   await manager.setQqBackend("napcat");
   expect(manager.getQqBackendAccounts()).toEqual({ napcat: "123456", snowluma: "654321" });
-  expect(new InitManager(paths).getQqBackendAccounts()).toEqual({ napcat: "123456", snowluma: "654321" });
+  expect(new InitManager(paths, "win32").getQqBackendAccounts()).toEqual({ napcat: "123456", snowluma: "654321" });
 });
 
 test("legacy message platform account belongs only to its saved backend", async () => {
@@ -215,7 +224,7 @@ for (const backend of ["napcat", "snowluma"] as const) {
     expect(manager.getQqBackendSync()).toBe("napcat");
     expect(manager.getQqBackendAccounts()[backend]).toBe("654321");
     expect(manager.getMessagePlatformQqAccount()).toBe(backend === "napcat" ? "654321" : "123456");
-    const restarted = new InitManager(paths);
+    const restarted = new InitManager(paths, "win32");
     restarted.ensureServiceReady = async () => [];
     await restarted.setQqBackend(backend);
     expect(restarted.getMessagePlatformQqAccount()).toBe("654321");
@@ -280,6 +289,63 @@ test("malformed SnowLuma runtime configuration is preserved and account changes 
   expect(await readFile(runtimePath, "utf8")).toBe("{invalid");
   expect(manager.getMessagePlatformQqAccount()).toBe("123456");
   expect(manager.readSnowLumaServicePortsSync().error).toContain("配置读取失败");
+});
+
+for (const backend of ["napcat", "snowluma"] as const) {
+  test(`${backend} reselect and account save preserve an existing connection byte for byte`, async () => {
+    const { paths, manager } = await fixture();
+    await manager.setQqAccount("123456", "first-token", backend);
+    const path = backend === "napcat"
+      ? join(paths.napcatRoot, "napcat", "config", "onebot11_123456.json")
+      : join(paths.snowlumaRoot, "config", "onebot_123456.json");
+    const config = JSON.parse(await readFile(path, "utf8"));
+    const server = backend === "napcat" ? config.network.websocketServers[0] : config.networks.wsServers[0];
+    server.host = "127.0.0.2";
+    server.port = 17998;
+    server.custom = { retained: true };
+    config.custom = ["existing-client-setting"];
+    const original = JSON.stringify(config, null, 4) + "\n";
+    await writeFile(path, original);
+    await manager.setQqBackend(backend);
+    await manager.setQqAccount("123456", undefined, backend);
+    expect(await readFile(path, "utf8")).toBe(original);
+    expect(await manager.protocols.connection()).toEqual({ host: "127.0.0.2", port: 17998, token: "first-token" });
+    await manager.setQqAccount("123456", "replacement-token", backend);
+    expect((await manager.protocols.connection()).token).toBe("replacement-token");
+    expect((await manager.protocols.connection()).port).toBe(17998);
+  });
+}
+
+test("legacy SnowLuma default connection remains the current account's source", async () => {
+  const { paths, manager } = await fixture();
+  await manager.setQqAccount("123456", "legacy-token", "snowluma");
+  const configRoot = join(paths.snowlumaRoot, "config");
+  const accountPath = join(configRoot, "onebot_123456.json");
+  const original = JSON.stringify({ custom: true, networks: { wsServers: [{ host: "127.0.0.2", port: 17999, accessToken: "legacy-token" }] } });
+  await writeFile(join(configRoot, "onebot.json"), original);
+  await rm(accountPath);
+  expect(await manager.protocols.connection()).toEqual({ host: "127.0.0.2", port: 17999, token: "legacy-token" });
+  expect(manager.readSnowLumaServicePortsSync().onebot).toBe(17999);
+  await manager.setQqBackend("snowluma");
+  await manager.setQqAccount("123456", undefined, "snowluma");
+  expect(existsSync(accountPath)).toBe(false);
+  expect(await readFile(join(configRoot, "onebot.json"), "utf8")).toBe(original);
+});
+
+test("a new SnowLuma account gets its own connection instead of borrowing the legacy default", async () => {
+  const { paths, manager } = await fixture();
+  await manager.setQqAccount("123456", "legacy-token", "snowluma");
+  const configRoot = join(paths.snowlumaRoot, "config");
+  const original = JSON.stringify({ networks: { wsServers: [{ port: 17999, accessToken: "legacy-token" }] } });
+  await writeFile(join(configRoot, "onebot.json"), original);
+  await rm(join(configRoot, "onebot_123456.json"));
+  await manager.setQqAccount("654321", "new-account-token", "snowluma");
+  expect(existsSync(join(configRoot, "onebot_654321.json"))).toBe(true);
+  expect((await manager.protocols.connection()).token).toBe("new-account-token");
+  expect((await manager.protocols.connection()).port).toBe(7988);
+  // Official SnowLuma keeps onebot.json as the current account's runtime copy.
+  expect(await readFile(join(configRoot, "onebot.json"), "utf8"))
+    .toBe(await readFile(join(configRoot, "onebot_654321.json"), "utf8"));
 });
 
 for (const backend of ["napcat", "snowluma"] as const) {

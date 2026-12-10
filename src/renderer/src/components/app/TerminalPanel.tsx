@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { useShortcut } from "@/lib/use-shortcut";
 import { cn } from "@/lib/utils";
 import { TerminalOutput } from "@/lib/terminal-output";
+import { localTerminalLogPath, shouldCopyTerminalKey, shouldForwardTerminalData } from "@/lib/terminal-interaction";
 
 const XTERM_THEME = {
   background: "#0c100e",
@@ -166,10 +167,7 @@ function terminalLinkMatches(line: IBufferLine): TerminalLinkMatch[] {
 }
 
 function localTerminalPath(maibotRoot: string | undefined, text: string): string | null {
-  if (!maibotRoot || !text.startsWith("logs/")) {
-    return null;
-  }
-  return `${maibotRoot.replace(/[\\/]+$/u, "")}\\${text.replace(/\//gu, "\\")}`;
+  return localTerminalLogPath(maibotRoot, text);
 }
 
 function createTerminalLinkProvider(terminal: Terminal, maibotRoot: string | undefined): ILinkProvider {
@@ -282,13 +280,16 @@ export function TerminalPanel({
     ? `${activeSession.cwd}${activeCommandText ? ` · ${activeCommandText}` : ""}`
     : (activeCommandText ?? "启动命令会在服务启动后显示");
   const canCreateUserTerminal = Boolean(window.maibotDesktop?.pty && maibotRoot);
-  const activeProcessStatus = activeTerminal.kind === "service" ? activeService?.status : activeSession?.status;
+  const activeInstance = activeService?.maibotHost?.instance;
+  const activeProcessStatus = activeTerminal.kind === "service"
+    ? activeService?.maibotHost ? activeInstance?.status : activeService?.status
+    : activeSession?.status;
   const activeProcessRunning = activeProcessStatus === "running";
   const activeProcessTransitioning = activeProcessStatus === "starting" || activeProcessStatus === "stopping";
   const terminalActionBusy = terminalActionSessionId === activeTerminal.sessionId || activeProcessTransitioning ||
     (activeTerminal.kind === "service" && Boolean(serviceActionBusy));
   const canControlActiveTerminal = activeTerminal.kind === "service"
-    ? Boolean(window.maibotDesktop && activeService)
+    ? Boolean(window.maibotDesktop && activeService && (!activeService.maibotHost || activeInstance))
     : Boolean(window.maibotDesktop?.pty && (activeSession?.cwd || maibotRoot));
 
   useEffect(() => {
@@ -416,6 +417,7 @@ export function TerminalPanel({
         scrollback: 100_000,
         tabStopWidth: 8,
         theme: XTERM_THEME,
+        windowsPty: window.maibotDesktop?.platform === "win32" ? { backend: "conpty" } : undefined,
       });
       const fitAddon = new FitAddon();
       const unicode11Addon = new Unicode11Addon();
@@ -430,7 +432,7 @@ export function TerminalPanel({
       const disposables: Disposable[] = [
         terminal.registerLinkProvider(createTerminalLinkProvider(terminal, maibotRoot)),
         terminal.onData((data) => {
-          if (!canWriteToSession(sessionsRef.current.get(sessionId))) {
+          if (!shouldForwardTerminalData(data, output.replaying) || !canWriteToSession(sessionsRef.current.get(sessionId))) {
             return;
           }
 
@@ -459,8 +461,16 @@ export function TerminalPanel({
         }),
       ];
 
+      if (window.maibotDesktop?.platform === "darwin") {
+        // The main-process VT parser answers live CPR, including hidden sessions.
+        // Consuming these read-only queries here prevents duplicate/stale replies.
+        for (const identifier of [{ final: "n" }, { prefix: "?", final: "n" }]) {
+          disposables.push(terminal.parser.registerCsiHandler(identifier, params => params[0] === 6));
+        }
+      }
+
       terminal.attachCustomKeyEventHandler((event) => {
-        if (event.type === "keydown" && event.ctrlKey && !event.altKey && event.key.toLowerCase() === "c") {
+        if (shouldCopyTerminalKey(event, window.maibotDesktop?.platform, Boolean(terminal.getSelection()))) {
           event.preventDefault();
           event.stopPropagation();
           void copyTerminalSelection(terminal);
@@ -1019,7 +1029,7 @@ export function TerminalPanel({
             disabled={!canControlActiveTerminal || terminalActionBusy}
             onClick={toggleActiveTerminal}
             size="sm"
-            title={`${activeProcessRunning ? "中止" : "启动"} ${activeService?.name ?? activeTerminal.title}`}
+            title={`${activeProcessRunning ? "中止" : "启动"} ${activeInstance?.name ?? activeService?.name ?? activeTerminal.title}`}
             variant={activeProcessRunning ? "destructive" : "outline"}
           >
             {terminalActionBusy ? <Loader2 className="animate-spin" /> : activeProcessRunning ? <Square /> : <Play />}

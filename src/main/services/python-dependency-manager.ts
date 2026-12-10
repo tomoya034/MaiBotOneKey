@@ -1,7 +1,11 @@
 ﻿import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { cp, lstat, mkdir, readFile, readlink, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
+import { macPythonParentPipeArgs } from "./macos-python-parent-pipe";
+import { pythonCandidates } from "../platform/python-paths";
+import { cp, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { parse as parseToml } from "smol-toml";
 import { isWindowsLongPathError } from "../../shared/windows-long-path";
 import type {
   ManagedPythonPackage,
@@ -18,6 +22,7 @@ import type {
 } from "../../shared/contracts";
 import { SourceSettingsManager } from "./source-settings-manager";
 import { activePythonEnvironmentRoot, isMaiBotPackageMode, readMaiBotDeployment } from "./maibot-deployment-state";
+import { externalDataRoot } from "../platform/data-root";
 
 const PYPI_SIMPLE_INDEX = "https://pypi.org/simple";
 const RESOURCE_PATHS_FILE = "resource-paths.json";
@@ -31,6 +36,7 @@ const STARTUP_UPGRADE_IDLE_TIMEOUT_MS = 10_000;
 const SIMPLE_ACCEPT = "application/vnd.pypi.simple.v1+json, application/json;q=0.9, text/html;q=0.8";
 const PYTHON_RUNTIME_DIR = "python";
 const PYTHON_ENV_MANIFEST = "maibot-python-env.json";
+const STARTUP_DEPENDENCIES_RECEIPT = "maibot-startup-dependencies-v1";
 const UNIX_PYTHON_LINKS = ["python", "python3"] as const;
 
 interface SimpleProjectFile {
@@ -52,7 +58,7 @@ interface FetchTextResult {
 
 interface StartupDependencyUpgradeResult {
   sourceFile: string;
-  sourceUrl: string;
+  sourceUrl?: string;
   targetDir: string;
   output: string[];
   installedAt: number;
@@ -458,15 +464,7 @@ export class PythonDependencyManager {
       // Windows embeddable Python usually keeps python.exe at the root instead.
     }
 
-    return [
-      join(root, "python.exe"),
-      join(root, "Scripts", "python.exe"),
-      join(root, "bin", "python.exe"),
-      ...versionedUnixPythons,
-      join(root, "python"),
-      join(root, "bin", "python3"),
-      join(root, "bin", "python"),
-    ];
+    return pythonCandidates(root, versionedUnixPythons);
   }
 
   private getExistingPythonEnvPath(): string | undefined {
@@ -496,16 +494,20 @@ export class PythonDependencyManager {
   }
 
   async ensurePythonEnvironment(onOutput?: PythonOutputHandler): Promise<string[]> {
+    if (this.paths.appBundleRoot) externalDataRoot(this.getPythonEnvRoot(), this.paths.appBundleRoot);
     if (this.getExistingPythonEnvPath()) {
       await this.repairPythonEnvironmentLinks(onOutput);
       await this.cleanupLegacyPythonDependencyRoot(onOutput);
       return [];
     }
 
-    const sourceRoot = this.getBundledPythonRoot();
-    if (!existsSync(sourceRoot)) {
-      throw new Error(`内置 Python 缺失，无法创建便携环境: ${sourceRoot}`);
+    const bundledRoot = this.getBundledPythonRoot();
+    if (!existsSync(bundledRoot)) {
+      throw new Error(`内置 Python 缺失，无法创建便携环境: ${bundledRoot}`);
     }
+    // fs.cp preserves a symlink at its root. Resolve the seed before copying so
+    // every writable generation is a real directory, never an alias to the seed.
+    const sourceRoot = await realpath(bundledRoot);
 
     const targetRoot = this.getPythonEnvRoot();
     const tempRoot = `${targetRoot}.tmp-${process.pid}-${Date.now().toString(36)}`;
@@ -514,7 +516,7 @@ export class PythonDependencyManager {
     onOutput?.(`copying bundled Python runtime to writable environment: ${targetRoot}`);
 
     try {
-      await cp(sourceRoot, tempRoot, { recursive: true, force: true, errorOnExist: false });
+      await cp(sourceRoot, tempRoot, { recursive: true, force: true, errorOnExist: false, verbatimSymlinks: true });
       await writeFile(
         join(tempRoot, PYTHON_ENV_MANIFEST),
         `${JSON.stringify({
@@ -528,6 +530,7 @@ export class PythonDependencyManager {
       );
       await rm(targetRoot, { recursive: true, force: true });
       await rename(tempRoot, targetRoot);
+      if ((await lstat(targetRoot)).isSymbolicLink() || await realpath(targetRoot) === sourceRoot) throw new Error("Python 环境未与内置 seed 隔离，已停止安装");
     } catch (error) {
       const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
       if (code !== "EXDEV") {
@@ -654,11 +657,11 @@ export class PythonDependencyManager {
     };
   }
 
-  async upgradeStartupDependencies(onOutput?: PythonOutputHandler): Promise<StartupDependencyUpgradeResult> {
+  async upgradeStartupDependencies(onOutput?: PythonOutputHandler, onPreparing?: () => void): Promise<StartupDependencyUpgradeResult> {
     if (!this.startupUpgradePromise) {
       const controller = new AbortController();
       this.startupUpgradeAbort = controller;
-      this.startupUpgradePromise = this.installProjectDeclaredDependencies(controller.signal, onOutput).finally(() => {
+      this.startupUpgradePromise = this.installProjectDeclaredDependencies(controller.signal, onOutput, onPreparing).finally(() => {
         if (this.startupUpgradeAbort === controller) {
           this.startupUpgradeAbort = undefined;
         }
@@ -711,14 +714,17 @@ export class PythonDependencyManager {
   private async installProjectDeclaredDependencies(
     signal?: AbortSignal,
     onOutput?: PythonOutputHandler,
+    onPreparing?: () => void,
   ): Promise<StartupDependencyUpgradeResult> {
     if (!this.fixedEnvironment && isMaiBotPackageMode(this.paths)) {
       const deployment = readMaiBotDeployment(this.paths.maibotRoot);
       if (!deployment) throw new Error("请先安装 MaiBot PyPI 环境");
-      const output = await this.runPython(["-I", "-c", "from importlib.metadata import version; import sys; actual=version('maibot'); assert actual == sys.argv[1], f'MaiBot version mismatch: {actual}'; import src.cli.tool; print(actual)", deployment.packageVersion], signal, onOutput);
+      let probe="from importlib.metadata import version; import sys; actual=version('maibot'); assert actual == sys.argv[1], f'MaiBot version mismatch: {actual}'; import src.cli.tool; print(actual)";
+      const args=[deployment.packageVersion];
+      if(deployment.workspace){probe+="; assert version('maibot-dashboard')==sys.argv[2], 'Dashboard pair mismatch'; assert version('maibot-plugin-sdk')==sys.argv[3], 'SDK pair mismatch'; from src.host.registry import SCHEMA_VERSION; from src.host.process import _run_gate; assert SCHEMA_VERSION==1 and callable(_run_gate), 'Host capabilities missing'";args.push(deployment.dashboardVersion!,deployment.workspace.sdkVersion);}
+      const output = await this.runPython(["-I","-c",probe,...args],signal,onOutput);
       return { sourceFile: "MaiBot package metadata", sourceUrl: deployment.sourceUrl, targetDir: this.getPythonPackagesRoot(), output, installedAt: Date.now() };
     }
-    await this.ensurePythonEnvironment(onOutput);
     const maibotRoot = this.paths.maibotRoot;
     const requirementsPath = join(maibotRoot, "requirements.txt");
     const pyprojectPath = join(maibotRoot, "pyproject.toml");
@@ -740,13 +746,29 @@ export class PythonDependencyManager {
       throw new Error(`MaiBot pyproject.toml has no usable [project.dependencies]: ${pyprojectPath}`);
     }
 
+    const sourceDependencies = pyprojectDependencies.length > 0
+      ? pyprojectDependencies
+      : await readRequirementsFile(requirementsPath);
+    const receiptPath = join(this.getPythonEnvRoot(), STARTUP_DEPENDENCIES_RECEIPT);
+    const fingerprint = await this.startupDependencyFingerprint(sourceFile, sourceDependencies);
+    const previous = fingerprint ? await readFile(receiptPath, "utf8").catch(() => undefined) : undefined;
+    signal?.throwIfAborted();
+    if (fingerprint && previous === fingerprint) {
+      return { sourceFile, targetDir: this.getPythonPackagesRoot(), output: [], installedAt: Date.now() };
+    }
+
+    onPreparing?.();
+    await this.ensurePythonEnvironment(onOutput);
+    const remember = async (): Promise<void> => {
+      const current = await this.startupDependencyFingerprint(sourceFile, sourceDependencies);
+      signal?.throwIfAborted();
+      if (current) await writeFile(receiptPath, current, "utf8").catch(() => undefined);
+    };
+
     if (pyprojectDependencies.length > 0) {
       onOutput?.(`using pyproject dependencies (${pyprojectDependencies.length} entries)`);
     }
 
-    const sourceDependencies = pyprojectDependencies.length > 0
-      ? pyprojectDependencies
-      : await readRequirementsFile(requirementsPath);
     let unsatisfied: UnsatisfiedDependency[];
     try {
       unsatisfied = pyprojectDependencies.length > 0
@@ -779,6 +801,7 @@ export class PythonDependencyManager {
     }
 
     if (unsatisfied.length === 0) {
+      await remember();
       const output = ["all declared requirements are already satisfied in portable Python environment"];
       for (const line of output) {
         onOutput?.(line);
@@ -821,6 +844,7 @@ export class PythonDependencyManager {
       onOutput,
     );
     await this.cleanupLegacyPythonDependencyRoot(onOutput);
+    if (corruptInstalled.length === 0) await remember();
 
     return {
       sourceFile,
@@ -829,6 +853,34 @@ export class PythonDependencyManager {
       output: result.output,
       installedAt: Date.now(),
     };
+  }
+
+  async invalidateStartupDependencies(): Promise<void> {
+    await unlink(join(this.getPythonEnvRoot(), STARTUP_DEPENDENCIES_RECEIPT)).catch(() => undefined);
+  }
+
+  private async startupDependencyFingerprint(sourceFile: string, requirements: string[]): Promise<string | undefined> {
+    const python = this.getExistingPythonEnvPath();
+    const packages = this.getExistingPythonSitePackagesRoot();
+    if (!python || !packages) return undefined;
+    const identity = async (path: string) => {
+      const info = await stat(path);
+      return [info.size, info.mtimeMs, info.ctimeMs];
+    };
+    try {
+      const files = (await readdir(packages)).filter((name) => name !== "__pycache__").sort();
+      const distributions = files.filter((name) => /\.(?:dist-info|egg-info|egg-link|pth)$/iu.test(name));
+      const metadata = await Promise.all(distributions.map(async (name) => {
+        const path = join(packages, name);
+        const entries = name.endsWith(".dist-info") ? ["METADATA", "RECORD"] : [];
+        return [name, await identity(path), await Promise.all(entries.map((file) => identity(join(path, file)).catch(() => null)))];
+      }));
+      return createHash("sha256").update(JSON.stringify([
+        sourceFile, requirements, python, await identity(python), packages, files, metadata,
+      ])).digest("hex");
+    } catch {
+      return undefined;
+    }
   }
 
   private async installRequirementsIntoEnvironment(
@@ -978,26 +1030,11 @@ print(json.dumps(missing, ensure_ascii=False))
   }
 
   private async readPyprojectDependencies(pyprojectPath: string): Promise<string[]> {
-    const script = String.raw`
-import json
-import pathlib
-import sys
-
-try:
-    import tomllib
-except ModuleNotFoundError:
-    import tomli as tomllib
-
-data = tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-dependencies = data.get("project", {}).get("dependencies", [])
-if not isinstance(dependencies, list):
-    dependencies = []
-print(json.dumps([item for item in dependencies if isinstance(item, str) and item.strip()]))
-`;
-    const output = await this.runPython(["-c", script, pyprojectPath]);
-    const raw = output.find((line) => line.trim().startsWith("[")) ?? "[]";
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+    const manifest = parseToml(await readFile(pyprojectPath, "utf8")) as { project?: { dependencies?: unknown } };
+    const dependencies = manifest.project?.dependencies;
+    return Array.isArray(dependencies)
+      ? dependencies.filter((item): item is string => typeof item === "string" && Boolean(item.trim()))
+      : [];
   }
 
   private async getUnsatisfiedDependencySpecifiers(dependencies: string[]): Promise<UnsatisfiedDependency[]> {
@@ -1228,7 +1265,7 @@ print(json.dumps(corrupt, ensure_ascii=False))
     onOutput?: PythonOutputHandler,
     extraEnv?: Record<string, string>,
   ): Promise<string[]> {
-    if (args.includes("-I")) args = ["-X", "utf8", ...args];
+    if (args.includes("-I")) args = ["-B", "-X", "utf8", ...args];
     if (onOutput) {
       return this.runPythonStreaming(args, signal, onOutput, extraEnv);
     }
@@ -1236,9 +1273,9 @@ print(json.dumps(corrupt, ensure_ascii=False))
     return new Promise((resolve, reject) => {
       execFile(
         this.getPythonPath(),
-        args,
+        args.includes("-I") && !args.includes("-B") ? ["-B", ...args] : args,
         {
-          cwd: this.paths.installRoot,
+          cwd: this.pythonProcessDirectory(),
           timeout: PIP_TIMEOUT_MS,
           windowsHide: true,
           maxBuffer: 8 * 1024 * 1024,
@@ -1268,9 +1305,11 @@ print(json.dumps(corrupt, ensure_ascii=False))
     return new Promise((resolve, reject) => {
       if (signal?.aborted) { reject(new Error("Python dependency install was cancelled")); return; }
       const output: string[] = [];
-      const child = spawn(this.getPythonPath(), args, {
-        cwd: this.paths.installRoot,
+      const isolatedArgs = args.includes("-I") && !args.includes("-B") ? ["-B", ...args] : args;
+      const child = spawn(this.getPythonPath(), process.platform === "darwin" && this.sourceSettingsManager?.officialPythonOnly ? macPythonParentPipeArgs(isolatedArgs) : isolatedArgs, {
+        cwd: this.pythonProcessDirectory(),
         windowsHide: true,
+        detached: process.platform !== "win32",
         env: this.buildPythonProcessEnv(extraEnv),
       });
       let termination: Promise<void> | undefined;
@@ -1283,7 +1322,12 @@ print(json.dumps(corrupt, ensure_ascii=False))
               resolve();
             });
           });
-        } else child.kill("SIGKILL");
+        } else if (child.pid) {
+          // This group belongs to the detached child created above, never a name scan.
+          try { process.kill(-child.pid, "SIGKILL"); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+          termination = Promise.resolve();
+        }
       };
       signal?.addEventListener("abort", stopChild, { once: true });
       this.startupUpgradeChild = child;
@@ -1297,6 +1341,10 @@ print(json.dumps(corrupt, ensure_ascii=False))
         stopChild();
         // Wait for close before rejecting so fallback/cleanup cannot race Python.
       }, timeoutMs);
+      const maximumDuration = setTimeout(() => {
+        timeoutError = new Error(`Python command exceeded maximum duration after ${Math.round(timeoutMs * 6 / 1000)}s`);
+        stopChild();
+      }, timeoutMs * 6);
 
       const emitLine = (line: string): void => {
         const normalized = line.trimEnd();
@@ -1308,6 +1356,7 @@ print(json.dumps(corrupt, ensure_ascii=False))
       };
 
       const collect = (chunk: Buffer, stream: "stdout" | "stderr"): void => {
+        timeout.refresh(); // Active downloads must not hit a fixed total-duration timeout.
         const current = stream === "stdout" ? stdoutBuffer : stderrBuffer;
         const parts = `${current}${chunk.toString("utf8")}`.replace(/\r(?!\n)/gu, "\n").split(/\n/u);
         const nextBuffer = parts.pop() ?? "";
@@ -1336,6 +1385,7 @@ print(json.dumps(corrupt, ensure_ascii=False))
           return;
         }
         settled = true;
+        clearTimeout(maximumDuration);
         signal?.removeEventListener("abort", stopChild);
         if (this.startupUpgradeChild === child) {
           this.startupUpgradeChild = undefined;
@@ -1374,6 +1424,19 @@ print(json.dumps(corrupt, ensure_ascii=False))
     });
   }
 
+  private pythonProcessDirectory(): string {
+    if (process.platform !== "darwin") return this.paths.installRoot;
+    for (const root of [this.paths.maibotRoot, this.paths.userDataRoot]) {
+      if (!root || !existsSync(root)) continue;
+      const info = lstatSync(root);
+      if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Python 工作资料位置不是独立资料夹，未启动命令");
+      if (this.paths.appBundleRoot) externalDataRoot(root, this.paths.appBundleRoot);
+      return root;
+    }
+    if (this.paths.appBundleRoot) throw new Error("实例资料目录尚未准备完成，禁止在 App 内执行 Python 命令");
+    return this.paths.installRoot; // Unpackaged upstream development/test callers.
+  }
+
   private buildPythonProcessEnv(extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = {
       ...process.env,
@@ -1381,9 +1444,15 @@ print(json.dumps(corrupt, ensure_ascii=False))
       PYTHONIOENCODING: "utf-8",
       PYTHONUTF8: "1",
       PYTHONNOUSERSITE: "1",
+      PYTHONDONTWRITEBYTECODE: "1",
     };
     delete env.PYTHONHOME;
     delete env.PYTHONPATH;
+    if (process.platform === "darwin" && this.paths.maibotRoot) env.MAIBOT_INSTANCE_DIR = this.paths.maibotRoot;
+    if (this.sourceSettingsManager?.officialPythonOnly) {
+      for (const key of Object.keys(env)) if (key.toUpperCase().startsWith("PIP_")) delete env[key];
+      Object.assign(env,{PIP_CONFIG_FILE:"/dev/null",PIP_NO_INPUT:"1",PIP_DISABLE_PIP_VERSION_CHECK:"1",PIP_CACHE_DIR:join(this.paths.instanceRegistryRoot??this.paths.userDataRoot??dirname(this.paths.maibotRoot),"pip-cache")});
+    }
     return env;
   }
 }

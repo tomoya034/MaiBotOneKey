@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "version": "2.56.1",
+  "platform": "darwin",
+  "arch": "arm64",
+  "minimumOS": "14.0",
+  "source": "https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz",
+  "sha256": "f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f",
+  "sourceCommit": "03b41523c576f26ad34085378717a0c1b287470f",
+  "checksums": "https://mirrors.edge.kernel.org/pub/software/scm/git/sha256sums.asc",
+  "license": "GPL-2.0-only with bundled notices; complete original source accompanies the runtime",
+  "signature": "official HTTPS published checksum matched; PGP signature not verified",
+  "owner": "immutable App runtime; official Core owns plugin installation and updates"
+}

@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { runProcess } from "./runtime-file-utils";
 
-export async function resolveGitPath(runtimeRoot: string): Promise<string | undefined> {
+export async function resolveGitPath(runtimeRoot: string, allowSystemGit = true): Promise<string | undefined> {
   const windows = process.platform === "win32";
   const executable = windows ? "git.exe" : "git";
   const candidates = [
@@ -16,7 +16,7 @@ export async function resolveGitPath(runtimeRoot: string): Promise<string | unde
           .filter((root): root is string => Boolean(root)).map((root) => join(root, "Git", "cmd", executable))
       : ["/usr/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git"]),
   ];
-  for (const candidate of new Set(candidates)) {
+  for (const candidate of new Set(allowSystemGit ? candidates : candidates.slice(0, 1))) {
     if (!existsSync(candidate) || /[\\/]Microsoft[\\/]WindowsApps[\\/]git\.exe$/iu.test(candidate)) continue;
     try {
       if (/^git version /u.test(await runProcess(candidate, ["--version"], process.cwd(), 3000))) return candidate;
