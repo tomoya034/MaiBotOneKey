@@ -14,7 +14,11 @@
 
 ## 歷史測試版本
 
-RC6 是當時完成的內部測試版本，並非新的產品發行。目前安裝包尚未公開；若完成安全及對應來源核對，將透過本庫的 [Releases](https://github.com/tomoya034/MaiBotOneKey/releases) 留存。原版採 ad-hoc 簽章，未經 Apple 公證，僅建議在隔離環境參考，不應取代官方版本或現有實例。
+RC6 是當時完成的內部測試版本，並非新的產品發行。[RC6 Public Archive（Pre-release）](https://github.com/tomoya034/MaiBotOneKey/releases/tag/rc6-public-archive) 已公開留存，僅清理私人建置路徑、補齊授權告知及重新簽章封裝，未新增功能。此版本僅適用 Apple Silicon（arm64），採 ad-hoc 簽章、未經 Apple 公證、無自動更新；僅建議在隔離環境參考，不應取代官方版本或現有實例。
+
+[DMG（227 MB）](https://github.com/tomoya034/MaiBotOneKey/releases/download/rc6-public-archive/MaiBot-OneKey-macOS-RC6-Public-Archive-arm64.dmg) · [完整對應來源（63.4 MB）](https://github.com/tomoya034/MaiBotOneKey/releases/download/rc6-public-archive/MaiBot-OneKey-macOS-RC6-Public-Archive-Source.zip) · [第三方授權](https://github.com/tomoya034/MaiBotOneKey/releases/download/rc6-public-archive/RC6-Third-Party-Notices.zip) · [SHA-256](https://github.com/tomoya034/MaiBotOneKey/releases/download/rc6-public-archive/SHA256SUMS.txt)
+
+公開歸檔版已在原 Apple Silicon Mac 重新驗證兩次隔離啟動與退出、PTY 輸入輸出及尺寸調整、子程序啟停、Python 套件載入與封裝簽章。未重跑完整歷史 QA。完整對應來源請使用上述專用 ZIP，而非 GitHub 自動產生的 Source code 封存。
 
 ## 開發成果
 
